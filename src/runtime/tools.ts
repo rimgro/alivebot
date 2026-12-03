@@ -26,6 +26,7 @@ import type { MemoryService } from "../store/memory.js";
 import type { MessageFormat, Outbox, OutgoingButtonRows, OutgoingChoiceList, OutgoingKeyboard, OutgoingMessage } from "../store/outbox.js";
 import type { NotifyMode, PolicyStore } from "../store/policy.js";
 import type { ReminderStore } from "../store/reminders.js";
+import type { RunMemorySearchUnavailable } from "../store/runs.js";
 import type { ThreadStore } from "../store/threads.js";
 import type { Logger } from "../log.js";
 import { canReadMemoryFact, retainedMemoryScopes, searchableMemoryScopes } from "./memory-access.js";
@@ -96,6 +97,14 @@ export interface RunHandle {
 	sleepSummary?: string;
 	lastStopReason?: string;
 	lastError?: string;
+	/**
+	 * Set when the pre-prompt memory search failed (#288). The run continues
+	 * without relevant memories; this is carried to the run record.
+	 *
+	 * Sticky for the whole run: once a search failed, the record keeps saying so
+	 * even if a later render in the same run found memory again.
+	 */
+	memorySearchUnavailable?: RunMemorySearchUnavailable;
 }
 
 export interface ToolDeps {

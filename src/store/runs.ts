@@ -257,6 +257,23 @@ export interface RunProviderNetworkError {
 }
 
 /**
+ * A failed pre-prompt memory search (#288).
+ *
+ * This is context degradation, not a provider failure: the run continues with
+ * no relevant memories and the prompt says so. `reason`/`code`/`hostname` are
+ * already classified and sanitized by `classifyNetworkError`; the record must
+ * never carry the raw embedding URL or an API token.
+ */
+export interface RunMemorySearchUnavailable {
+	/** Classified reason of the failure: an errno or a short sanitized text. */
+	reason: string;
+	/** Lowest-level errno, e.g. `EAI_AGAIN`, `ETIMEDOUT`, `ECONNRESET`. */
+	code?: string;
+	/** Host named by the error cause (`api.cloudflare.com`); never a URL. */
+	hostname?: string;
+}
+
+/**
  * The provider-error block of a run record, sanitized. Older records have no
  * field at all; malformed blocks are ignored rather than thrown on.
  */
@@ -416,6 +433,12 @@ export interface RunRecord {
 	 * stop treating a dead route as a model failure.
 	 */
 	providerNetwork?: RunProviderNetworkError;
+	/**
+	 * Pre-prompt memory search that failed (#288): the run continued, but without
+	 * relevant memories. Context degradation, not a provider failure — this field
+	 * must never change `stopReason`, `providerError` or `providerNetwork`.
+	 */
+	memorySearchUnavailable?: RunMemorySearchUnavailable;
 	/** Pi session file backing this run, so a resume can reopen the exact session. */
 	sessionFile?: string;
 	/** Human-readable interruption summary, written when a harness restart drains the run. */

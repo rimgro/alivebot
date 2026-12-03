@@ -1,5 +1,6 @@
 import type { AliveEvent } from "../store/events.js";
 import type { NotifyPolicyFile } from "../store/policy.js";
+import { sanitizeHostname, sanitizeNetworkReason } from "../retry.js";
 import type { Reminder } from "../store/reminders.js";
 import { runTurnCount, type RunRecord } from "../store/runs.js";
 import { cacheHitRate, formatRate } from "../usage/cache.js";
@@ -285,6 +286,12 @@ export interface AwakePromptInput {
 	journalTail: string[];
 	summary: string;
 	relevantMemories: Array<{ text: string; scopes: string[]; validFrom: string }>;
+	/**
+	 * Present only when the pre-prompt memory search failed (#288). The run goes
+	 * on without relevant memories, and the model must not mistake the empty
+	 * section for "the memory has no matches".
+	 */
+	memorySearchUnavailable?: { reason: string; code?: string; hostname?: string };
 	recentRuns: RunRecord[];
 	policy: NotifyPolicyFile;
 	costTodayUsd: number;
@@ -304,6 +311,26 @@ export interface AwakePromptInput {
 		result?: string;
 		error?: string;
 	}>;
+}
+
+/**
+ * The one line that says the memory search failed (#288), or nothing.
+ *
+ * It is rendered only when the field is present, so a successful search keeps
+ * the prompt byte-identical to before. Both awake and nudge use it because both
+ * are built from the same `promptInput`.
+ */
+function memorySearchUnavailableSection(input: AwakePromptInput): string | undefined {
+	const unavailable = input.memorySearchUnavailable;
+	if (!unavailable) return undefined;
+	const reason = sanitizeNetworkReason(oneLine(unavailable.reason, 200));
+	const code = sanitizeNetworkReason(oneLine(unavailable.code ?? "", 80));
+	const hostname = sanitizeHostname(unavailable.hostname);
+	const detail = [code || reason, hostname]
+		.filter((part): part is string => typeof part === "string" && part.length > 0)
+		.join(" ");
+	return `Memory search unavailable this run${detail ? ` (${detail})` : ""} — relevant memories were not loaded. ` +
+		`Do not claim the memory has no matches; call the memory tool explicitly if you need it.`;
 }
 
 function carriedOver(input: AwakePromptInput, context: MaskContext): string[] {
@@ -407,6 +434,8 @@ export function renderAwakePrompt(input: AwakePromptInput): string {
 		);
 	}
 
+	const unavailable = memorySearchUnavailableSection(input);
+	if (unavailable) sections.push(unavailable);
 	sections.push(`### Carried over\n\n${carriedOver(input, context).join("\n\n")}`);
 	sections.push(renderBudgetSection(input));
 
@@ -426,6 +455,8 @@ export function renderNudgePrompt(input: NudgePromptInput): string {
 			`Your last turn ended with plain text and no tool call. Private thought is not an action and nothing was sent. ` +
 			`Do not stop: either act, or call \`idle\` to wait, or call \`sleep\` if you are done.`,
 	);
+	const unavailable = memorySearchUnavailableSection(input);
+	if (unavailable) sections.push(unavailable);
 	if (input.events.length > 0) {
 		sections.push(
 			`### New events (${input.events.length})\n\n${input.events

@@ -23,6 +23,7 @@ import { Logger } from "../log.js";
 import { EventStore } from "../store/events.js";
 import { Journal } from "../store/journal.js";
 import { NoteStore } from "../store/notes.js";
+import type { MemoryFact } from "../store/memory.js";
 import { FakeMemoryStore } from "./fake-memory.js";
 import { Outbox } from "../store/outbox.js";
 import { PolicyStore } from "../store/policy.js";
@@ -232,6 +233,21 @@ class FakeSession {
 		// the only decision that stops it (pi 1.6 `finishTurn`, #263).
 		const decision = await this.agent.finishTurn?.({ message: { role: "assistant", stopReason: "stop" }, toolResults: [] }, undefined);
 		return (decision as { action?: string } | undefined)?.action === "end";
+	}
+}
+
+/** Memory double with a scripted search result or a scripted failure (#288). */
+class ScriptedMemory extends FakeMemoryStore {
+	constructor(
+		private readonly facts: MemoryFact[] = [],
+		private readonly failure?: unknown,
+	) {
+		super();
+	}
+
+	override async search(): Promise<MemoryFact[]> {
+		if (this.failure !== undefined) throw this.failure;
+		return this.facts;
 	}
 }
 
@@ -2744,6 +2760,142 @@ section("a provider network failure is classified on the record and redelivered 
 	check("a failure after work is not a provider network failure", worked?.providerNetwork === undefined, worked?.providerNetwork);
 	check("a failure after work is not retried", promptsAfterWorked - promptsBeforeWorked === 1, promptsAfterWorked - promptsBeforeWorked);
 	drainInbox();
+}
+
+// ---------------------------------------------------------------------------
+section("a memory-search network failure degrades context instead of failing the run (#288)");
+{
+	// The pre-prompt embedding call is the one outbound step before the model:
+	// before #288 its failure landed in the prompt's generic catch and closed the
+	// run as a provider error with zero turns. It must now degrade the context.
+	policy.reset();
+	resetRunHealth();
+	resetContextWarn();
+	drainInbox();
+	store.append({
+		kind: "user_message",
+		source: "test",
+		priority: "normal",
+		title: "memory outage",
+		text: "what did we decide about the release?",
+		thread: "alice",
+		expectsReply: true,
+	});
+	// `fetch` hides the real reason in `cause`; the record and warn line must keep
+	// the classified errno/host, never the embedding URL or its token.
+	const memoryFailure = Object.assign(new TypeError("fetch failed"), {
+		cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.cloudflare.com"), {
+			code: "EAI_AGAIN",
+			hostname: "api.cloudflare.com",
+			errno: -3008,
+		}),
+	});
+	const originalMemory = deps.memory;
+	deps.memory = new ScriptedMemory([], memoryFailure);
+	let promptSeen = "";
+	handler = async (session) => {
+		promptSeen = session.prompts.at(-1) ?? "";
+		session.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "working" }], stopReason: "endTurn" } });
+		await session.turn();
+		await call(retainTool, { facts: [], scopes: [] });
+		await call(sleepTool, { summary: "memory search degraded (#288)", summary_md: "# memory search degraded\n" });
+		session.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "sleeping" }], stopReason: "endTurn" } });
+	};
+	const degraded = makeAgentRunner();
+	await degraded.init();
+	let record: RunRecord | null | undefined;
+	try {
+		record = await degraded.execute();
+	} finally {
+		deps.memory = originalMemory;
+	}
+	check("the run still reaches the model", promptSeen.length > 0, promptSeen.length);
+	check("the run completed a turn", runTurnCount(record ?? {}) > 0, record?.turnCount);
+	check("a failed memory search does not close the run as an error", record?.stopReason !== "error", record?.stopReason);
+	check("the record is not a provider network failure", record?.providerNetwork === undefined, record?.providerNetwork);
+	check(
+		"the record marks the degraded memory search with the classified code",
+		record?.memorySearchUnavailable?.code === "EAI_AGAIN",
+		record?.memorySearchUnavailable,
+	);
+	check(
+		"the record carries the classified reason and host",
+		record?.memorySearchUnavailable?.reason === "EAI_AGAIN" &&
+			record?.memorySearchUnavailable?.hostname === "api.cloudflare.com",
+		record?.memorySearchUnavailable,
+	);
+	const memoryWarning = logRecords()
+		.filter((entry) => entry.level === "warn" && entry.msg.includes(`run #${record?.index} memory search unavailable`))
+		.at(-1);
+	check(
+		"one warn line names the errno and the host without a URL",
+		memoryWarning?.data?.code === "EAI_AGAIN" &&
+			memoryWarning?.data?.hostname === "api.cloudflare.com" &&
+			!memoryWarning.msg.includes("https://"),
+		memoryWarning,
+	);
+	check(
+		"the prompt tells the model the memory search was unavailable",
+		promptSeen.includes("Memory search unavailable this run") && promptSeen.includes("api.cloudflare.com"),
+		promptSeen.includes("Memory search unavailable this run"),
+	);
+}
+
+section("a successful memory search leaves the prompt and the record unchanged (#288)");
+{
+	policy.reset();
+	resetRunHealth();
+	resetContextWarn();
+	drainInbox();
+	store.append({
+		kind: "user_message",
+		source: "test",
+		priority: "normal",
+		title: "memory works",
+		text: "what did we decide about the release?",
+		thread: "alice",
+		expectsReply: true,
+	});
+	const fact: MemoryFact = {
+		id: "fact-288",
+		text: "the release freeze starts on Friday",
+		scopes: ["project:alive"],
+		createdAt: "2026-01-01T00:00:00.000Z",
+		validFrom: "2026-01-01T00:00:00.000Z",
+		active: true,
+		supersedes: [],
+	};
+	const originalMemory = deps.memory;
+	deps.memory = new ScriptedMemory([fact]);
+	let promptSeen = "";
+	handler = async (session) => {
+		promptSeen = session.prompts.at(-1) ?? "";
+		session.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "working" }], stopReason: "endTurn" } });
+		await session.turn();
+		await call(retainTool, { facts: [], scopes: [] });
+		await call(sleepTool, { summary: "memory search healthy (#288)", summary_md: "# memory search healthy\n" });
+		session.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "sleeping" }], stopReason: "endTurn" } });
+	};
+	const healthy = makeAgentRunner();
+	await healthy.init();
+	let record: RunRecord | null | undefined;
+	try {
+		record = await healthy.execute();
+	} finally {
+		deps.memory = originalMemory;
+	}
+	const memoryWarning = logRecords()
+		.filter((entry) => entry.level === "warn" && entry.msg.includes(`run #${record?.index} memory search unavailable`))
+		.at(-1);
+	check("the successful search leaves no degradation on the record", record?.memorySearchUnavailable === undefined, record?.memorySearchUnavailable);
+	check("the successful search logs no memory warning", memoryWarning === undefined, memoryWarning);
+	check("the prompt still carries the fact", promptSeen.includes(fact.text), promptSeen.includes(fact.text));
+	check(
+		"the prompt has no unavailable section",
+		!promptSeen.includes("Memory search unavailable this run"),
+		promptSeen.includes("Memory search unavailable this run"),
+	);
+	check("the run completed normally", record?.stopReason === "slept" && runTurnCount(record ?? {}) > 0, { stopReason: record?.stopReason, turns: record?.turnCount });
 }
 
 process.stdout.write(
