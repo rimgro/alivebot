@@ -100,6 +100,9 @@ export interface RunHandle {
 	/**
 	 * Set when the pre-prompt memory search failed (#288). The run continues
 	 * without relevant memories; this is carried to the run record.
+	 *
+	 * Sticky for the whole run: once a search failed, the record keeps saying so
+	 * even if a later render in the same run found memory again.
 	 */
 	memorySearchUnavailable?: RunMemorySearchUnavailable;
 }

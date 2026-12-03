@@ -1257,9 +1257,10 @@ export class AgentRunner {
 	 * degradation (#288).
 	 *
 	 * The run must survive a dead embedding route exactly like #282 taught the
-	 * provider path to: the log gets one line with the errno/hostname, never the
+	 * provider path to: the log gets a line with the errno/hostname, never the
 	 * embedding URL or token, and the prompt tells the model the search was
-	 * unavailable rather than empty.
+	 * unavailable rather than empty. One line is written per failed search, so an
+	 * awake plus a nudge failure in the same run leaves two.
 	 */
 	private memorySearchFailure(run: RunHandle, caught: unknown): RunMemorySearchUnavailable {
 		const classification = classifyNetworkError(caught);
@@ -1297,9 +1298,11 @@ export class AgentRunner {
 			} catch (caught) {
 				relevantMemories = [];
 				memorySearchUnavailable = this.memorySearchFailure(run, caught);
-				// Keep it on the handle for the run record; the prompt uses the
-				// per-render value so a later successful search can be shown as such.
-				run.memorySearchUnavailable = memorySearchUnavailable;
+				// Sticky on purpose: the flag records that this run *lost* context
+				// at some point, so a later successful search (a nudge re-render)
+				// must not erase it from the run record. The prompt itself uses the
+				// per-render value, so a healthy re-render carries no section.
+				run.memorySearchUnavailable ??= memorySearchUnavailable;
 			}
 		}
 		const today = runs.usageToday();
