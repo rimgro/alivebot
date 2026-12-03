@@ -8,13 +8,13 @@ import { term, stamp } from "../term.js";
 import type { AliveEvent } from "../store/events.js";
 import type { EventStore } from "../store/events.js";
 import type { PolicyStore } from "../store/policy.js";
-import { runTurnCount, type ContextResetReason, type RunLog, type RunProviderError, type RunProviderNetworkError, type RunRecord, type RunStoppedBy, type RunStopReason } from "../store/runs.js";
+import { runTurnCount, type ContextResetReason, type RunLog, type RunMemorySearchUnavailable, type RunProviderError, type RunProviderNetworkError, type RunRecord, type RunStoppedBy, type RunStopReason } from "../store/runs.js";
 import type { ThreadStore } from "../store/threads.js";
 import { renderAwakePrompt, renderInterruptPrompt, renderLongRunWarning, renderNudgePrompt } from "./prompt.js";
 import { TurnTraceRecorder, hasUsage, residualUsage } from "./run-trace.js";
 import type { RunAnomalyEvent, RunEventSink } from "../store/run-events.js";
 import { hasWakeWorthyPending } from "./wake.js";
-import { classifyNetworkError, withRetries } from "../retry.js";
+import { classifyNetworkError, sanitizeHostname, sanitizeNetworkReason, withRetries } from "../retry.js";
 import { maskSecrets } from "../secrets.js";
 import { cacheHitRate, isColdCacheRun } from "../usage/cache.js";
 import { privateMemoryScope } from "./memory-access.js";
@@ -978,6 +978,9 @@ export class AgentRunner {
 				error,
 				providerError: finalStopReason === "error" && errorSource === "provider" ? providerError : undefined,
 				providerNetwork: finalStopReason === "error" && errorSource === "provider" ? providerNetwork : undefined,
+				// A degraded pre-prompt memory search is context loss, not a provider
+				// failure: it is recorded beside the stop reason, never instead of it.
+				memorySearchUnavailable: run.memorySearchUnavailable,
 				sessionFile: this.session.sessionFile,
 				summary,
 				events,
@@ -1249,6 +1252,32 @@ export class AgentRunner {
 		return renderNudgePrompt({ ...(await this.promptInput(run, redeliveryRange)), nudge: run.nudges });
 	}
 
+	/**
+	 * Turn a pre-prompt memory search failure into a classified, secret-free
+	 * degradation (#288).
+	 *
+	 * The run must survive a dead embedding route exactly like #282 taught the
+	 * provider path to: the log gets one line with the errno/hostname, never the
+	 * embedding URL or token, and the prompt tells the model the search was
+	 * unavailable rather than empty.
+	 */
+	private memorySearchFailure(run: RunHandle, caught: unknown): RunMemorySearchUnavailable {
+		const classification = classifyNetworkError(caught);
+		const reason = sanitizeNetworkReason(oneLine(classification.reason, 200)) || "memory search failed";
+		const code = classification.code ? sanitizeNetworkReason(oneLine(classification.code, 80)) : undefined;
+		const hostname = sanitizeHostname(classification.hostname);
+		const detail = [code ?? reason, hostname].filter((part): part is string => Boolean(part)).join(" ");
+		this.deps.log.warn(
+			`run #${run.index} memory search unavailable (${detail}), continuing without relevant memories`,
+			{
+				reason,
+				...(code ? { code } : {}),
+				...(hostname ? { hostname } : {}),
+			},
+		);
+		return { reason, ...(code ? { code } : {}), ...(hostname ? { hostname } : {}) };
+	}
+
 	private async promptInput(run: RunHandle, redeliveryRange: { fromSeq: number; toSeq: number } | undefined) {
 		const { config, store, runs } = this.deps;
 		const inbound = new Set(run.events.filter((e) => e.thread).map((e) => e.thread as string));
@@ -1256,9 +1285,23 @@ export class AgentRunner {
 			.unsettled(config.config.loop.maxNudges)
 			.filter((thread) => !inbound.has(thread.thread));
 		const memoryQuery = run.events.map((event) => `${event.title} ${event.text}`).join(" ");
-		const relevantMemories = config.config.memory.enabled !== false && memoryQuery.trim()
-			? await this.deps.toolDeps.memory.search(memoryQuery, 6, [privateMemoryScope(this.deps.config)])
-			: [];
+		// Only the memory search is allowed to degrade the prompt (#288): a failed
+		// embedding call leaves the run without relevant memories instead of closing
+		// it as a provider error before the model is ever reached. Everything else in
+		// promptInput is local and must keep failing the run as before.
+		let relevantMemories: Array<{ text: string; scopes: string[]; validFrom: string }> = [];
+		let memorySearchUnavailable: RunMemorySearchUnavailable | undefined;
+		if (config.config.memory.enabled !== false && memoryQuery.trim()) {
+			try {
+				relevantMemories = await this.deps.toolDeps.memory.search(memoryQuery, 6, [privateMemoryScope(this.deps.config)]);
+			} catch (caught) {
+				relevantMemories = [];
+				memorySearchUnavailable = this.memorySearchFailure(run, caught);
+				// Keep it on the handle for the run record; the prompt uses the
+				// per-render value so a later successful search can be shown as such.
+				run.memorySearchUnavailable = memorySearchUnavailable;
+			}
+		}
 		const today = runs.usageToday();
 		return {
 			runIndex: run.index,
@@ -1275,6 +1318,7 @@ export class AgentRunner {
 			journalTail: this.deps.toolDeps.journal.tail(40),
 			summary: readSummary(config.paths.summaryPath),
 			relevantMemories,
+			...(memorySearchUnavailable ? { memorySearchUnavailable } : {}),
 			recentRuns: runs.list(3),
 			policy: this.deps.policy.load(),
 			costTodayUsd: today.cost + (this.deps.toolDeps.workers?.usageToday() ?? 0),
