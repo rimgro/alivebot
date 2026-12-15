@@ -1,6 +1,6 @@
 {
   "name": "alive",
-  "version": "0.38.6",
+  "version": "0.38.7",
   "private": true,
   "description": "A long-lived agent runtime built on @earendil-works/pi-coding-agent: system prompt -> poll -> tool calls -> outbound messages as tool use -> poll",
   "type": "module",
