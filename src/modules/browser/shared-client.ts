@@ -103,16 +103,86 @@ async function* responseBody(stream: ReadableStream<Uint8Array>): AsyncGenerator
 
 async function* emptyBody(): AsyncGenerator<Uint8Array> {}
 
+function errorCode(error: unknown): string | undefined {
+	if (!error || typeof error !== "object") return undefined;
+	const cause = (error as { cause?: unknown }).cause;
+	if (cause && typeof cause === "object" && "code" in cause) { const code = (cause as { code?: unknown }).code; if (typeof code === "string" && code) return code; }
+	if ("code" in error) { const code = (error as { code?: unknown }).code; if (typeof code === "string" && code) return code; }
+	return undefined;
+}
+
+function isTimeoutError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	if ((error as { name?: unknown }).name === "TimeoutError") return true;
+	const cause = (error as { cause?: unknown }).cause;
+	return !!cause && typeof cause === "object" && (cause as { name?: unknown }).name === "TimeoutError";
+}
+
+function formatValue(value: unknown): string {
+	if (value === undefined) return "undefined";
+	if (typeof value === "string") return value;
+	try { const text = JSON.stringify(value); return text === undefined ? String(value) : text; } catch { return String(value); }
+}
+
+function normalizedOrigin(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value) return undefined;
+	try { const origin = new URL(value).origin; return origin && origin !== "null" ? origin : undefined; } catch { return undefined; }
+}
+
+function normalizedOriginSet(values: unknown): Set<string> | undefined {
+	if (!Array.isArray(values)) return undefined;
+	const set = new Set<string>();
+	for (const value of values) set.add(normalizedOrigin(value) ?? (typeof value === "string" ? value : formatValue(value)));
+	return set;
+}
+
 export async function sharedMetadata(config: BrowserConfig, signal?: AbortSignal): Promise<SharedMetadata> {
+	const origin = sharedOrigin(config.sharedUrl);
+	const token = sharedToken(config);
+	let response: Response;
 	try {
-		const response = await fetch(`${sharedOrigin(config.sharedUrl)}/v1/status`, { headers: { Authorization: `Bearer ${sharedToken(config)}` }, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(config.actionTimeoutMs), ...(signal ? [signal] : [])]) });
-		if (!response.ok) throw new Error();
-		const metadata = await response.json() as SharedMetadata;
-		if (metadata.protocol !== 1 || !metadata.browserVersion || !["chrome", "fortress"].includes(metadata.engine)) throw new Error();
-		if (metadata.engine !== config.engine || (config.engine === "fortress" && metadata.fortressImage !== config.fortressImage)) throw new Error();
-		if (config.signing.enabled && (metadata.signing?.agentUrl !== config.signing.agentUrl || JSON.stringify([...metadata.signing.origins].sort()) !== JSON.stringify([...config.signing.origins].sort()))) throw new Error();
-		return metadata;
-	} catch { throw new Error("Shared browser host is unavailable, unauthorized, or differs from the configured engine/signing policy; no local browser was started"); }
+		response = await fetch(`${origin}/v1/status`, { headers: { Authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(config.actionTimeoutMs), ...(signal ? [signal] : [])]) });
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		if (isTimeoutError(error)) throw new Error(`Shared browser host timed out after ${config.actionTimeoutMs} ms; no local browser was started`);
+		const code = errorCode(error);
+		throw new Error(`Shared browser host unreachable${code ? ` (${code})` : ""}; no local browser was started`);
+	}
+	if (!response.ok) {
+		await response.body?.cancel().catch(() => {});
+		if (response.status === 401) throw new Error("Shared browser host unauthorized (HTTP 401): check the shared browser token; no local browser was started");
+		if (response.status === 503) throw new Error("Shared browser host is up but not ready (HTTP 503): browser/signing/bridge not started or disconnected; no local browser was started");
+		throw new Error(`Shared browser host refused with HTTP ${response.status}; no local browser was started`);
+	}
+	let raw: unknown;
+	try {
+		raw = await response.json();
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		if (isTimeoutError(error)) throw new Error(`Shared browser host timed out after ${config.actionTimeoutMs} ms; no local browser was started`);
+		throw new Error("Shared browser host returned a malformed status response; no local browser was started");
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Shared browser host returned a malformed status response; no local browser was started");
+	const metadata = raw as SharedMetadata;
+	if (metadata.protocol !== 1) throw new Error(`Shared browser host protocol mismatch: expected 1 got ${formatValue(metadata.protocol)}; no local browser was started`);
+	if (typeof metadata.browserVersion !== "string" || !metadata.browserVersion) throw new Error("Shared browser host returned a malformed status response; no local browser was started");
+	if (!["chrome", "fortress"].includes(metadata.engine) || metadata.engine !== config.engine) throw new Error(`Shared browser host engine mismatch: expected ${config.engine} got ${formatValue(metadata.engine)}; no local browser was started`);
+	if (config.engine === "fortress" && metadata.fortressImage !== config.fortressImage) throw new Error(`Shared browser host fortress image mismatch: expected ${config.fortressImage} got ${formatValue(metadata.fortressImage)}; no local browser was started`);
+	if (config.signing.enabled) {
+		if (!metadata.signing) throw new Error("Shared browser host signing policy mismatch: host reports no signing identity; no local browser was started");
+		const expectedAgent = normalizedOrigin(config.signing.agentUrl);
+		const gotAgent = normalizedOrigin(metadata.signing.agentUrl);
+		if (!expectedAgent || !gotAgent || expectedAgent !== gotAgent) throw new Error(`Shared browser host signing agentUrl mismatch: expected ${config.signing.agentUrl} got ${formatValue(metadata.signing.agentUrl)}; no local browser was started`);
+		const expectedOrigins = normalizedOriginSet(config.signing.origins) ?? new Set<string>();
+		const gotOrigins = normalizedOriginSet(metadata.signing.origins);
+		if (!gotOrigins || expectedOrigins.size !== gotOrigins.size || [...expectedOrigins].some(value => !gotOrigins.has(value))) {
+			const missing = [...expectedOrigins].filter(value => !gotOrigins?.has(value));
+			const extra = gotOrigins ? [...gotOrigins].filter(value => !expectedOrigins.has(value)) : [];
+			const detail = gotOrigins ? `missing [${missing.join(", ")}] extra [${extra.join(", ")}]` : `expected [${[...expectedOrigins].join(", ")}] got ${formatValue(metadata.signing.origins)}`;
+			throw new Error(`Shared browser host signing origins mismatch: ${detail}; no local browser was started`);
+		}
+	}
+	return metadata;
 }
 
 /** Relay a freshly signed public directory without distributing the host's private key. */

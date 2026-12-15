@@ -117,7 +117,7 @@ export class SharedBrowserHost {
 			}
 			this.bridge = protocolServer(this.browser, config.driver, this.maxClients);
 			this.bridgeUrl = await this.bridge.listen(0, "127.0.0.1");
-			this.metadata = { protocol: 1, engine: config.engine, browserVersion: this.browser.version(), fortressImage: this.fortress?.image, fortressCanvas, ...(identity ? { signing: { agentUrl: identity.agentUrl, keyId: identity.keyId, origins: [...config.signing.origins] } } : {}) };
+			this.metadata = { protocol: 1, engine: config.engine, browserVersion: this.browser.version(), fortressImage: this.fortress?.image, fortressCanvas, ...(identity ? { signing: { agentUrl: identity.agentUrl, keyId: identity.keyId, origins: [...new Set(config.signing.origins.map(value => { try { return new URL(value).origin; } catch { return value; } }))] } } : {}) };
 			this.browser.on("disconnected", () => { this.metadata = undefined; if (!this.stopping) this.options.failure?.(); });
 		} catch (error) { await this.close(); throw error; }
 	}
