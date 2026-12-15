@@ -92,7 +92,15 @@ function launchFixture(directory: string): BrowserContext {
 		keyboard: { press: async () => {} },
 		screenshot: async () => Buffer.from(`fixture-screenshot:${name}`),
 		goto: async (value: string) => { current.visits.push(value); },
-		evaluate: async () => "fixture-agent",
+		evaluate: async (fn: unknown, arg?: unknown) => { try { const __doc = { title: "Fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false }); if ((selector.includes("recaptcha") || selector === "#challenge-form") && challengeSessions.has(name)) return [el()]; if (selector.includes("#challenge-form button") && challengeSessions.has(name)) return [el()]; return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} } catch { return "fixture-agent"; } },
 		bringToFront: async () => {},
 		setViewportSize: async () => {},
 	});

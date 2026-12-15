@@ -25,6 +25,7 @@ const hosts: ModuleHost[] = [];
 class FakePage extends EventEmitter {
 	address = "about:blank";
 	challenge = false;
+	privateField = false;
 	statusCode = 200;
 	responseHeaders: Record<string, string> = {};
 	inputs: unknown[] = [];
@@ -45,6 +46,15 @@ class FakePage extends EventEmitter {
 	parentFrame() { return null; }
 	viewportSize() { return { width: 900, height: 720 }; }
 	async title() { return this.titleText; }
+	async evaluate(fn: unknown, arg?: unknown) { const page = this; const __doc = { title: this.titleText, querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false }); if (selector === "#challenge-form") return page.challenge ? [el()] : []; if (selector.includes("#challenge-form button") || selector.includes("#challenge-form input")) return page.challenge ? [el()] : []; if (selector.includes('type="password"') || selector.includes("one-time-code")) return (page as unknown as { privateField?: boolean }).privateField ? [el()] : []; return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }
 	async goto(url: string) {
 		this.address = url;
 		this.gotos++;

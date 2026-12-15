@@ -24,6 +24,7 @@
     "test:browser:port": "tsx src/dev/browser-port-test.ts",
     "test:browser:download": "tsx src/dev/browser-download-test.ts",
     "test:browser:access": "tsx src/dev/browser-access-test.ts",
+    "test:browser:probe": "tsx src/dev/browser-probe-test.ts",
     "test:browser:access:e2e": "tsx src/dev/browser-access-e2e-test.ts",
     "test:browser:content:e2e": "tsx src/dev/browser-content-e2e-test.ts",
     "test:browser:heavy": "tsx src/dev/browser-heavy-test.ts",

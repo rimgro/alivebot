@@ -97,7 +97,15 @@ try {
 	incoming.push({ update_id: 1, message: privateMessage(requestForBot.code) });
 	loaded = loadConfig({ cwd: root, overrides: { modules: { ...loaded.config.modules, telegram: { ...loaded.config.modules.telegram, enabled: true, token: "fixture-only", tokenEnv: "TEST_OPERATOR_TOKEN", apiBase: `http://127.0.0.1:${(api.address() as { port: number }).port}`, allowedUserIds: [], allowedChatIds: ["777"] } } } });
 	const page = new EventEmitter();
-	Object.assign(page, { title: async () => "Fixture", mouse: { up: async () => {} }, frames: () => [], locator: () => ({ count: async () => 0 }), url: () => "https://fixture.test/", isClosed: () => false });
+	Object.assign(page, { evaluate: async (fn: unknown, arg?: unknown) => { const __doc = { title: "Fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false });  return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }, title: async () => "Fixture", mouse: { up: async () => {} }, frames: () => [], locator: () => ({ count: async () => 0 }), url: () => "https://fixture.test/", isClosed: () => false });
 	const context = new EventEmitter();
 	Object.assign(context, { pages: () => [page], setDefaultTimeout: () => {}, close: async () => context.emit("close") });
 	const browser = new BrowserModule({ port: 0, publicUrl: "https://phone.test", minActionIntervalMs: 0 }, { launch: async () => context as unknown as BrowserContext });
