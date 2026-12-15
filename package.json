@@ -86,6 +86,7 @@
     "test:fortress:start": "tsx src/dev/fortress-start-test.ts",
     "test:browser:shared:signing": "tsx src/dev/browser-shared-signing-test.ts",
     "test:browser:agent:e2e": "tsx src/dev/browser-agent-e2e-test.ts",
+    "test:browser:agent:click:e2e": "tsx src/dev/browser-agent-click-e2e-test.ts",
     "test:recovery": "tsx src/dev/recovery-test.ts",
     "test:dashboard": "tsx src/dev/dashboard-test.ts",
     "test:dashboard:auth": "tsx src/dev/dashboard-auth-test.ts",
