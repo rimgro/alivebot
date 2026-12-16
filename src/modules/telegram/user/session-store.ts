@@ -12,6 +12,7 @@
  *    only presence, size and mtime, and errors carry the path alone.
  */
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -25,7 +26,16 @@ export class UserSessionStore {
 	async read(): Promise<string | undefined> {
 		let raw: string;
 		try {
-			raw = await fs.readFile(this.file, "utf8");
+			const handle = await fs.open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+			try {
+				const info = await handle.stat();
+				if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o077) !== 0) {
+					throw new Error("expected a private regular session file (0600)");
+				}
+				raw = await handle.readFile("utf8");
+			} finally {
+				await handle.close();
+			}
 		} catch (error) {
 			if (isNotFound(error)) return undefined;
 			throw new Error(`cannot read the telegram user session at ${this.file}: ${describeError(error)}`);
@@ -46,7 +56,7 @@ export class UserSessionStore {
 		const temp = path.join(dir, `.${path.basename(this.file)}.${process.pid}.${randomUUID()}.tmp`);
 		try {
 			await ensurePrivateDir(dir);
-			const handle = await fs.open(temp, "w", USER_SESSION_FILE_MODE);
+			const handle = await fs.open(temp, "wx", USER_SESSION_FILE_MODE);
 			try {
 				await handle.writeFile(session, "utf8");
 				// The mode passed to open() is masked by umask; an explicit chmod is

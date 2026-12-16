@@ -20,6 +20,9 @@ import {
 	type TelegramUserConfig,
 } from "../modules/telegram/user/config.js";
 import { UserSessionStore } from "../modules/telegram/user/session-store.js";
+import { TelegramUserModule } from "../modules/telegram/user/module.js";
+import type { ModuleContext, ModuleEventInput } from "../events/api.js";
+import { setTimeout as wait } from "node:timers/promises";
 
 let failures = 0;
 
@@ -276,8 +279,75 @@ try {
 		}
 	}
 
+	section("Personal account tool and durable notifications");
+	{
+		const settings = validateTelegramUserConfig({
+			enabled: true, apiId: 123, allowedChatIds: ["-1001", "-1002"], writeChatIds: ["-1002"],
+		});
+		check("cannot grant writes outside the read list", !!thrown(() =>
+			validateTelegramUserConfig({ ...settings, writeChatIds: ["-1003"] })));
+		const dir = fs.mkdtempSync(path.join(root, "runtime-"));
+		fs.writeFileSync(path.join(dir, ".env"), "TELEGRAM_API_HASH=test-hash-value\n");
+		await new UserSessionStore(resolveUserSessionFile(settings, dir)).save(SESSION_VALUE);
+		const events: ModuleEventInput[] = [];
+		const sent: string[] = [];
+		let run!: (action: string, chat: string, text?: string) => Promise<unknown>;
+		let latest = 5;
+		const boot = async () => {
+			const mod = new TelegramUserModule(settings, () => ({
+				connect: async () => {}, disconnect: async () => {}, me: async () => ({ id: "42" }),
+				dialogs: async () => ["-1001", "-1002"].map(id => ({
+					id, name: "Group", send: async (body: string) => sent.push(body),
+					read: async (limit: number, after?: number) => Array.from({ length: latest }, (_, i) => ({
+						id: i + 1, sender: "1", date: 1, out: i === 5, text: `message-${i + 1} test-hash-value`,
+					})).filter(m => m.id > (after ?? 0)).slice(-limit),
+				})),
+			}));
+			await mod.start({
+				config: DEFAULT_CONFIG, paths: { configPath: path.join(dir, "alive.config.json"), stateDir: dir },
+				signal: new AbortController().signal, moduleDir: () => dir, log: { warn() {} },
+				event: (event: ModuleEventInput) => events.push(event),
+				registerTools: ([tool]: Parameters<ModuleContext["registerTools"]>[0]) => {
+					run = (action, chat, text) => tool.execute("test", { action, chat, text }, undefined, undefined, {} as never);
+				},
+			} as unknown as ModuleContext);
+			for (let i = 0; i < 100 && mod.status().state === "connecting"; i++) await wait(5);
+			check("connects with profile .env", mod.status().state === "ready");
+			return mod;
+		};
+		let mod = await boot();
+		try {
+			await run("send", "-1001", "denied");
+			await run("send", "-1002", "test-hash-value");
+			await run("send", "-1002", "ok");
+			check("only authorized, non-secret send succeeds", sent.join() === "ok");
+			await run("subscribe", "-1003");
+			await run("subscribe", "-1001");
+			check("only allowed subscription persisted", mod.status().subscriptions === 1);
+			await mod.stop();
+			latest = 7;
+			mod = await boot();
+			check("restart catches up without backlog, outgoing or secrets", events.length === 1 &&
+				events[0].wake === true && !events[0].expectsReply && events[0].text.includes("message-7") &&
+				!/message-[1-6]|test-hash-value/.test(events[0].text));
+			await mod.stop();
+			mod = await boot();
+			await run("unsubscribe", "-1001");
+			await mod.stop();
+			latest++;
+			mod = await boot();
+			check("no duplicate or post-unsubscribe notification", events.length === 1 && mod.status().subscriptions === 0);
+		} finally {
+			await mod.stop();
+		}
+	}
+
 	section("UserSessionStore: errors carry the path, never the content");
 	{
+		const linked = path.join(root, "linked");
+		fs.symlinkSync(root, linked);
+		check("session cannot escape via linked directory", !!thrown(() =>
+			resolveUserSessionFile({ enabled: true, sessionFile: "linked/session" }, root)));
 		const file = path.join(root, "unwritable", "session");
 		const store = new UserSessionStore(file);
 		// A directory where the session file should be: every fs call fails, and the

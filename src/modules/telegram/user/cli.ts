@@ -21,6 +21,9 @@
  *    server-side logOut fails, and says so.
  */
 import * as readline from "node:readline";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { collectSecretEnv, readEnvFileValues } from "../../../config-secrets.js";
 import type { LoadedConfig } from "../../../config.js";
 import { resolveUserApiHash, resolveUserSessionFile, telegramUserReadiness, type TelegramUserConfig } from "./config.js";
 import {
@@ -32,6 +35,53 @@ import {
 } from "./client.js";
 import { TelegramUserIdentityStore, identityFileForSession, type TelegramUserIdentityRecord } from "./identity.js";
 import { UserSessionStore } from "./session-store.js";
+import { userSecretEnv } from "../vault.js";
+
+function envFile(config: LoadedConfig) {
+	return path.join(path.dirname(config.paths.configPath), ".env");
+}
+
+export async function telegramUserDialogs(config: LoadedConfig): Promise<number> {
+	if (!process.stdout.isTTY) throw new Error("user-dialogs requires a terminal");
+	const settings = config.config.modules.telegram.user;
+	const env = userSecretEnv(config, collectSecretEnv(envFile(config)));
+	if (!settings || !telegramUserReadiness(settings, env).ok) throw new Error("Check alive telegram user-status");
+	const session = await new UserSessionStore(resolveUserSessionFile(settings, config.paths.stateDir)).read();
+	if (!session) throw new Error("Run alive telegram login first");
+	const client = createGramJsClient({ apiId: settings.apiId!, apiHash: resolveUserApiHash(settings, env), session });
+	try {
+		await client.connect();
+		for (const { id, name } of await client.dialogs("operator")) {
+			process.stdout.write(`${id}\t${JSON.stringify(name)}\n`);
+		}
+		return 0;
+	} catch {
+		throw new Error("Cannot list Telegram dialogs; check login and network");
+	} finally {
+		await client.disconnect();
+	}
+}
+
+export async function telegramUserKey(config: LoadedConfig): Promise<number> {
+	if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error("user-key requires a TTY");
+	const name = config.config.modules.telegram.user?.apiHashEnv ?? "TELEGRAM_API_HASH";
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error("Invalid apiHashEnv");
+	const file = envFile(config);
+	if (Object.hasOwn(readEnvFileValues(file), name)) throw new Error(`${name} already exists in .env`);
+	const hash = await askHidden(process.stdin, process.stderr, "Telegram api_hash (ввод скрыт): ");
+	if (!/^[a-f0-9]{32}$/i.test(hash)) throw new Error("Expected 32 hexadecimal characters");
+	const fd = fs.openSync(file, fs.constants.O_APPEND | fs.constants.O_WRONLY | fs.constants.O_CREAT |
+		fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+	try {
+		if (!fs.fstatSync(fd).isFile()) throw new Error("Expected a regular .env file");
+		fs.fchmodSync(fd, 0o600);
+		fs.writeFileSync(fd, `\n${name}=${hash}\n`);
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+	return 0;
+}
 
 /** Interactive input used by `login`; injectable so tests never touch a TTY. */
 export interface TelegramUserPrompter {
@@ -103,7 +153,7 @@ async function safeDisconnect(client: { disconnect(): Promise<void> }): Promise<
 export async function telegramUserLogin(options: TelegramUserCliOptions): Promise<number> {
 	const out = options.out ?? writer(process.stdout);
 	const err = options.err ?? writer(process.stderr);
-	const env = options.env ?? process.env;
+	const env = options.env ?? userSecretEnv(options.config, collectSecretEnv(envFile(options.config)));
 	const settings = options.config.config.modules.telegram.user;
 	if (!settings) {
 		err("telegram user login недоступен: в конфиге нет блока modules.telegram.user");
@@ -189,7 +239,7 @@ export async function telegramUserLogin(options: TelegramUserCliOptions): Promis
 export async function telegramUserLogout(options: TelegramUserCliOptions): Promise<number> {
 	const out = options.out ?? writer(process.stdout);
 	const err = options.err ?? writer(process.stderr);
-	const env = options.env ?? process.env;
+	const env = options.env ?? userSecretEnv(options.config, collectSecretEnv(envFile(options.config)));
 	const settings = options.config.config.modules.telegram.user;
 	const sessionFile = resolveUserSessionFile(settings ?? DISABLED_USER_CONFIG, options.config.paths.stateDir);
 	const sessions = new UserSessionStore(sessionFile);
@@ -259,7 +309,7 @@ interface SessionStatus {
  */
 export async function telegramUserStatus(options: TelegramUserCliOptions): Promise<number> {
 	const out = options.out ?? writer(process.stdout);
-	const env = options.env ?? process.env;
+	const env = options.env ?? userSecretEnv(options.config, collectSecretEnv(envFile(options.config)));
 	const settings = options.config.config.modules.telegram.user;
 	const readiness = settings
 		? telegramUserReadiness(settings, env)

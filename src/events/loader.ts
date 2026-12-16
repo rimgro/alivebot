@@ -3,6 +3,8 @@ import { pathToFileURL } from "node:url";
 import type { AliveConfig, LoadedConfig } from "../config.js";
 import type { Logger } from "../log.js";
 import type { AliveModule, AliveModuleFactory } from "./api.js";
+import { applySecretEnv } from "../config-secrets.js";
+import { TelegramVault } from "../modules/telegram/vault.js";
 
 export interface ModuleLoadResult {
 	modules: AliveModule[];
@@ -19,6 +21,24 @@ export interface ModuleLoadResult {
 export async function loadModules(config: LoadedConfig, log: Logger): Promise<ModuleLoadResult> {
 	const modules: AliveModule[] = [];
 	const errors: ModuleLoadResult["errors"] = [];
+	const profile = config;
+	const intake = config.config.modules.telegram.secretIntake;
+	if (intake?.moduleEnv.length) {
+		// Supply only module factories, never config show, the sandbox or process.env.
+		const modules = structuredClone(config.config.modules);
+		try {
+			const vault = new TelegramVault(intake, config.paths.stateDir);
+			const env: Record<string, string> = {};
+			for (const name of intake.moduleEnv) {
+				const value = vault.read(name);
+				if (value) env[name] = value;
+			}
+			applySecretEnv({ modules }, env);
+			config = { ...config, config: { ...config.config, modules } };
+		} catch {
+			errors.push({ name: "secret-vault", error: "Cannot open module secrets; check key and vault" });
+		}
+	}
 	const cfg = config.config;
 
 	if (cfg.modules.telegram.enabled) {
@@ -27,6 +47,15 @@ export async function loadModules(config: LoadedConfig, log: Logger): Promise<Mo
 			modules.push(new TelegramModule(cfg.modules.telegram));
 		} catch (err) {
 			errors.push({ name: "telegram", error: message(err) });
+		}
+	}
+
+	if (cfg.modules.telegram.user?.enabled) {
+		try {
+			const { TelegramUserModule } = await import("../modules/telegram/user/module.js");
+			modules.push(new TelegramUserModule(cfg.modules.telegram.user));
+		} catch (err) {
+			errors.push({ name: "telegram-user", error: message(err) });
 		}
 	}
 
@@ -56,9 +85,9 @@ export async function loadModules(config: LoadedConfig, log: Logger): Promise<Mo
 	for (const spec of cfg.modules.external) {
 		if (spec.enabled === false) continue;
 		try {
-			modules.push(await loadExternalModule(config, log, spec.name, spec.path, spec.options));
+			modules.push(await loadExternalModule(profile, log, spec.name, spec.path, spec.options));
 		} catch (err) {
-			errors.push({ name: spec.name, error: message(err) });
+			errors.push({ name: spec.name, error: intake?.moduleEnv.length ? "External module failed to load" : message(err) });
 		}
 	}
 
@@ -119,6 +148,13 @@ export function describeModules(config: AliveConfig): ModuleDescription[] {
 		detail: telegram.enabled
 			? `${telegram.tokenEnv || "—"}${telegram.allowedChatIds.length > 0 ? `, ${telegram.allowedChatIds.length} chat(s)` : ", all chats"}`
 			: undefined,
+	});
+	const user = telegram.user;
+	out.push({
+		name: "telegram-user",
+		enabled: user?.enabled ?? false,
+		source: "builtin",
+		detail: user?.enabled ? `${user.allowedChatIds?.length ?? 0} allowed, ${user.writeChatIds?.length ?? 0} writable` : undefined,
 	});
 	const grafana = config.modules.grafana;
 	out.push({

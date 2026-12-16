@@ -1437,6 +1437,7 @@ export interface AgentDetail {
 }
 
 export interface AgentDetailOptions extends AgentSummaryOptions {
+	trendDays?: number;
 	/** Parsed `kind` / `period` / `q` / `page` parameters; defaults to all, page 1. */
 	timelineQuery?: TimelineQuery;
 }
@@ -1463,7 +1464,7 @@ export function loadAgentDetail(
 		// Newest first, bounded: the detail page is an overview, not an export.
 		runs: runs.slice(-30).reverse(),
 		totals: sumRuns(runs),
-		trend: buildCostTrend(profile, { now: options.now }),
+		trend: buildCostTrend(profile, { now: options.now, days: options.trendDays }),
 		reminders: readReminders(profile.stateDir).map(toReminderView),
 	};
 }

@@ -431,14 +431,7 @@ function isLoopbackIp(ip: string): boolean {
 }
 
 function isLoopbackHostHeader(hostHeader: string): boolean {
-	const host = hostHeader.trim().toLowerCase();
-	if (host.startsWith("[")) {
-		const end = host.indexOf("]");
-		return end > 0 && host.slice(1, end) === "::1";
-	}
-	const colon = host.lastIndexOf(":");
-	const name = colon >= 0 ? host.slice(0, colon) : host;
-	return name === "127.0.0.1" || name === "localhost";
+	return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(hostHeader.trim());
 }
 
 /**
@@ -463,15 +456,10 @@ function clientIp(req: http.IncomingMessage, exposed: boolean): string {
  * foreign Origin, a missing Origin or a mismatched Host is rejected before the
  * session or CSRF check.
  */
-function originAndHostAllowed(req: http.IncomingMessage, publicOrigin: string): boolean {
+function originAndHostAllowed(req: http.IncomingMessage, publicOrigin?: string): boolean {
 	const host = headerValue(req.headers.host)?.trim().toLowerCase();
 	if (!host) return false;
-	let publicHost: string;
-	try {
-		publicHost = new URL(publicOrigin).host.toLowerCase();
-	} catch {
-		return false;
-	}
+	const publicHost = publicOrigin ? new URL(publicOrigin).host.toLowerCase() : undefined;
 	const rawOrigin = headerValue(req.headers.origin);
 	if (!rawOrigin) return false;
 	// Chrome serialises the Origin of a same-origin form POST as the literal
@@ -729,7 +717,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 				`dashboard: saved ${profile.id} settings (${result.changed.map((change) => change.label).join(", ")})`,
 			);
 			res.writeHead(303, {
-				location: `${settingsPath(profile.id)}?saved=1`,
+				location: `${settingsPath(profile.id)}?saved=1${submission.control ? `&field=${encodeURIComponent(submission.control.id)}` : ""}`,
 				"content-length": "0",
 				"cache-control": "no-store",
 				"x-content-type-options": "nosniff",
@@ -825,6 +813,12 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			}
 			const publicBase = currentPublicOrigin();
 			const exposed = publicBase !== undefined;
+			const host = req.headers.host ?? "";
+			const allowedHost = isLoopbackHostHeader(host) || (publicBase && host.toLowerCase() === new URL(publicBase).host);
+			if (!allowedHost || (!exposed && method === "POST" && req.headers.origin !== undefined && !originAndHostAllowed(req))) {
+				send(res, 403, renderErrorPage(403, "request origin or host is not allowed", fallbackContext()), false);
+				return;
+			}
 
 			// One-time external-access ticket: exchange for a short session cookie.
 			// Deliberately before the session gate — the ticket *is* the credential.
@@ -962,6 +956,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 						}
 						const searchParams = new URL(req.url ?? "/", "http://127.0.0.1").searchParams;
 						const detail = loadAgentDetail(profile, {
+							trendDays: [7, 14, 30, 90].find(days => String(days) === searchParams.get("days")),
 							now: now(),
 							timelineQuery: parseTimelineQuery(searchParams),
 						});
@@ -1005,7 +1000,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 							env,
 							now: now(),
 							...(auth ? { auth } : {}),
-						}, { csrfToken, saved: searchParams.get("saved") === "1" }), headOnly, {
+						}, { csrfToken, saved: searchParams.get("saved") === "1", activeControl: searchParams.get("field") ?? undefined }), headOnly, {
 							"content-security-policy": SETTINGS_CSP,
 						});
 						return;

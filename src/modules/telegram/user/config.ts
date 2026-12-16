@@ -9,6 +9,7 @@
  * directory with restrictive permissions, never next to the code.
  */
 import * as path from "node:path";
+import { lstatSync } from "node:fs";
 
 export interface TelegramUserConfig {
 	/** Master switch. Off by default: a user login is never implied by a bot config. */
@@ -29,6 +30,7 @@ export interface TelegramUserConfig {
 	 * the whole block and `{ enabled: true, apiId: 123 }` must stay valid.
 	 */
 	allowedChatIds?: string[];
+	writeChatIds?: string[];
 }
 
 /** Default sub-path of the session file inside the state directory. */
@@ -62,9 +64,17 @@ export function validateTelegramUserConfig(value: unknown, path = "modules.teleg
 		out.apiId = raw.apiId as number;
 	}
 	if (raw.apiHashEnv !== undefined) out.apiHashEnv = requireNonEmptyString(raw.apiHashEnv, `${path}.apiHashEnv`);
-	if (raw.apiHash !== undefined) throw new Error(apiHashNotSupported(path, out.apiHashEnv));
+	if (raw.apiHash !== undefined || raw.api_hash !== undefined) throw new Error(apiHashNotSupported(path, out.apiHashEnv));
 	if (raw.sessionFile !== undefined) out.sessionFile = validateSessionFile(raw.sessionFile, `${path}.sessionFile`);
 
+	if (raw.writeChatIds !== undefined) {
+		if (!Array.isArray(raw.writeChatIds) || !raw.writeChatIds.every(id =>
+			typeof id === "string" && /^-?[1-9]\d*$/.test(id) &&
+			Array.isArray(raw.allowedChatIds) && raw.allowedChatIds.includes(id))) {
+			throw new Error(`${path}.writeChatIds must contain numeric strings from allowedChatIds`);
+		}
+		out.writeChatIds = raw.writeChatIds;
+	}
 	if (raw.allowedChatIds === undefined) return out;
 	if (!Array.isArray(raw.allowedChatIds)) {
 		throw new Error(`${path}.allowedChatIds must be an array of non-empty chat ids or @usernames`);
@@ -117,6 +127,9 @@ function validateSessionFile(value: unknown, label: string): string {
 		throw new Error(`${label} must be relative to the state directory, got an absolute path`);
 	}
 	const normalized = path.normalize(trimmed);
+	if (normalized === "." || path.basename(normalized) === "identity.json") {
+		throw new Error(`${label} must name a separate session file`);
+	}
 	if (normalized === ".." || normalized.startsWith(`..${path.sep}`) || path.isAbsolute(normalized)) {
 		throw new Error(`${label} must stay inside the state directory, ".." is not allowed`);
 	}
@@ -145,6 +158,11 @@ export function resolveUserSessionFile(config: TelegramUserConfig, stateDir: str
 	const target = path.resolve(base, configured || DEFAULT_USER_SESSION_SUBPATH);
 	if (target === base || !target.startsWith(base + path.sep)) {
 		throw new Error(`telegram user session file must stay inside the state directory ${base}`);
+	}
+	for (let current = target; current !== base; current = path.dirname(current)) {
+		if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+			throw new Error("telegram user session path cannot contain symbolic links");
+		}
 	}
 	return target;
 }

@@ -59,6 +59,7 @@ import { redeliverLocalAgentMessage } from "./agent-messaging.js";
 import type { ChatTransport } from "../transports/types.js";
 import { ModuleHost } from "../events/host.js";
 import { loadModules } from "../events/loader.js";
+import { profileSecret } from "../modules/telegram/vault.js";
 import type { AliveModule } from "../events/api.js";
 import { term } from "../term.js";
 import { formatDuration, nextMidnight, sleep } from "../util.js";
@@ -182,7 +183,7 @@ export class AliveRuntime {
 			databasePath: resolveMemoryDatabasePath(this.config),
 			embeddingProvider: memoryConfig.embeddingProvider,
 			embeddingBaseUrl: memoryConfig.embeddingBaseUrl,
-			embeddingApiKey: process.env[memoryConfig.embeddingApiKeyEnv] ?? "",
+			embeddingApiKey: profileSecret(this.config, memoryConfig.embeddingApiKeyEnv) ?? process.env[memoryConfig.embeddingApiKeyEnv] ?? "",
 			embeddingModel: memoryConfig.embeddingModel,
 			embeddingDimensions: memoryConfig.embeddingDimensions,
 			revisionThreshold: memoryConfig.revisionThreshold,
@@ -347,7 +348,15 @@ export class AliveRuntime {
 	private buildTransports(): ChatTransport[] {
 		const transports: ChatTransport[] = [];
 		if (this.config.config.chat.console) transports.push(new ConsoleTransport());
-		if (this.config.config.chat.http.enabled) transports.push(new HttpTransport(this.config.config.chat.http));
+		const http = this.config.config.chat.http;
+		if (http.enabled) {
+			const name = http.tokenEnv;
+			if (name && this.config.config.modules.telegram.secretIntake?.moduleEnv.includes(name)) {
+				const token = profileSecret(this.config, name);
+				if (!token?.trim()) throw new Error("Missing required HTTP chat token in profile vault");
+				transports.push(new HttpTransport({ ...http, token, tokenEnv: undefined }));
+			} else transports.push(new HttpTransport(http));
+		}
 		if (transports.length === 0) transports.push(new NullTransport());
 		return transports;
 	}

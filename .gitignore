@@ -22,3 +22,6 @@ alive.config.local.json
 *.key
 *.p12
 *.pfx
+
+# presentation lives in the separate rimgro/slava-deck repo
+/presentation

@@ -25,9 +25,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseEnv } from "node:util";
 import { validateToolAllowlist } from "../agents.js";
 import type { AliveConfig } from "../config.js";
-import { formatFieldPath, isSecretKey } from "../config-secrets.js";
+import { formatFieldPath, isSecretKey, readEnvFileValues } from "../config-secrets.js";
 import { validateSandboxConfig } from "../sandbox/config.js";
 import { createMaskContext, maskSecrets, validateSecretsConfig, type SecretsConfig } from "../secrets.js";
 import { validateWorkersConfig, type WorkerPermissions } from "../workers/config.js";
@@ -619,6 +620,9 @@ export function createDashboardBackup(
 		);
 	}
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	if (!isInsideDirectory(realDirectory(profile.profileDir), realDirectory(dir))) {
+		throw new SettingsEditError(400, "backup directory resolves outside profile");
+	}
 	const stamp = backupStamp(now);
 	let sequence = 0;
 	let target = path.join(dir, `${path.basename(file)}-${stamp}-${String(sequence).padStart(3, "0")}.bak`);
@@ -627,7 +631,7 @@ export function createDashboardBackup(
 		if (sequence > 999) throw new Error(`too many backups for ${path.basename(file)}`);
 		target = path.join(dir, `${path.basename(file)}-${stamp}-${String(sequence).padStart(3, "0")}.bak`);
 	}
-	fs.copyFileSync(file, target);
+	fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
 	fs.chmodSync(target, 0o600);
 	pruneBackups(profile, file);
 	return target;
@@ -650,15 +654,15 @@ function detectJsonIndent(text: string): string {
 	return match?.[1] ?? "\t";
 }
 
-function writeFileAtomic(file: string, content: string): void {
-	const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
+function writeFileAtomic(file: string, content: string, privateFile = false): void {
+	const mode = !privateFile && fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
 	const directory = path.dirname(file);
 	const temporary = path.join(
 		directory,
 		`.${path.basename(file)}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`,
 	);
 	try {
-		fs.writeFileSync(temporary, content, { encoding: "utf8", mode });
+		fs.writeFileSync(temporary, content, { encoding: "utf8", mode, flag: "wx" });
 		fs.chmodSync(temporary, mode);
 		fs.renameSync(temporary, file);
 	} catch (error) {
@@ -672,6 +676,7 @@ function writeFileAtomic(file: string, content: string): void {
 // ---------------------------------------------------------------------------
 
 export interface SettingsSubmission {
+	control?: { id: string; value: string };
 	/** Raw JSON text of the editable config document, when the field was posted. */
 	configText?: string;
 	/** Prompt file bodies, keyed by prompt. Absent fields are left untouched. */
@@ -714,6 +719,12 @@ export function readSettingsCsrfToken(params: URLSearchParams): string {
  * so an untouched file is not rewritten just because the form round-tripped it.
  */
 export function parseSettingsSubmission(params: URLSearchParams): SettingsSubmission {
+	if (params.has("control")) {
+		if (params.size !== 3 || !params.has("csrf") || !params.has("value")) {
+			throw new SettingsEditError(400, "invalid control submission");
+		}
+		return { prompts: {}, control: { id: params.get("control")!, value: params.get("value")! } };
+	}
 	assertFormShape(params);
 	const submission: SettingsSubmission = { prompts: {} };
 	const config = params.get("config");
@@ -734,7 +745,7 @@ export function parseSettingsSubmission(params: URLSearchParams): SettingsSubmis
 // ---------------------------------------------------------------------------
 
 export interface SettingsChange {
-	kind: "config" | PromptKey;
+	kind: "config" | "secret" | PromptKey;
 	label: string;
 	file: string;
 	backup?: string;
@@ -768,7 +779,16 @@ export function applySettingsEdit(
 	const now = options.now ?? Date.now();
 	const plan: PlannedWrite[] = [];
 
-	if (submission.configText !== undefined) {
+	if (submission.control) {
+		const control = settingsControls(profile).find(item => item.id === submission.control!.id);
+		if (!control) throw new SettingsEditError(400, "unknown setting");
+		if (control.secret) {
+			const file = saveSecret(profile, control.secret, submission.control.value);
+			return { changed: [{ kind: "secret", label: ".env", file }], backupsDir: backupsDirectory(profile) };
+		}
+		if (configDisabledReason(profile)) throw new SettingsEditError(400, "config is read-only");
+		plan.push(planControl(profile, control, submission.control.value));
+	} else if (submission.configText !== undefined) {
 		const configDisabled = configDisabledReason(profile);
 		if (configDisabled) throw new SettingsEditError(400, `config is not editable from the dashboard: ${configDisabled}`);
 		const configWrite = planConfigWrite(profile, submission.configText);
@@ -780,6 +800,7 @@ export function applySettingsEdit(
 		if (content === undefined) continue;
 		const spec = PROMPT_SPECS[key];
 		const file = resolveWritableTarget(profile.profileDir, spec.path(profile));
+		if (path.basename(file) === ".env") throw new SettingsEditError(400, "invalid prompt target");
 		const current = readTextFile(file);
 		if (current === content) continue;
 		// The page renders secrets masked, so a submitted value equal to the
@@ -828,6 +849,155 @@ export function applySettingsEdit(
 		changed.push({ kind: item.kind, label: item.label, file: item.file, backup });
 	}
 	return { changed, backupsDir: backupsDirectory(profile) };
+}
+
+interface SettingControl {
+	group: string;
+	id: string;
+	label: string;
+	value: string | boolean | number;
+	max?: number;
+	min?: number;
+	secret?: string;
+	configured?: boolean;
+	ids?: boolean;
+}
+
+// Only server-selected paths are editable. Never serialize a hydrated module.
+function settingsControls(profile: DashboardProfile): SettingControl[] {
+	const config = profile.config.config;
+	const controls: SettingControl[] = [];
+	const envFile = path.join(path.dirname(profile.configPath), ".env");
+	const stat = fs.lstatSync(envFile, { throwIfNoEntry: false });
+	const env = !settingsDisabledReason(profile) && stat?.isFile() && stat.size <= DASHBOARD_MAX_BODY_BYTES
+		? readEnvFileValues(resolveWritableTarget(profile.profileDir, envFile)) : {};
+	const field = (group: string, id: string, min?: number, max?: number) => {
+		const value = valueAtPath(config, id.split("."));
+		if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+			const label = group === "Agent" ? id : id.replace(/^(modules\.[^.]+|memory|chat\.http)\./, "");
+			controls.push({ group, id, label, value, min, max });
+		}
+	};
+	const key = (group: string, name: unknown) => {
+		if (typeof name !== "string" || !/^[A-Z_][A-Z0-9_]{0,126}(?:KEY|TOKEN|SECRET|PASSWORD|HASH)$/.test(name)) return;
+		controls.push({ group, id: `secret:${name}`, label: name, value: "", secret: name, configured: !!env[name] });
+	};
+	const { telegram, grafana, browser, external } = config.modules;
+	field("Agent", "model");
+	for (const flag of flagViews(effectiveConfigDoc(config))) {
+		if (!["sandbox.networkAccess", "modules.browser.enabled"].includes(flag.path)) field("Agent", flag.path);
+	}
+	for (const prop of ["enabled", "requireMentionInGroups", "linkPreview", "typingIndicator", "ingestEdits", "transcription.enabled", "transcription.model"]) {
+		field("Telegram", `modules.telegram.${prop}`);
+	}
+	field("Telegram", "modules.telegram.pollTimeoutSec", 1, 60);
+	field("Telegram", "modules.telegram.editDebounceMs", 0, 60000);
+	for (const label of ["allowedChatIds", "allowedUserIds", "allowedBotIds"] as const) {
+		controls.push({ group: "Telegram", id: `modules.telegram.${label}`, label,
+			value: telegram[label].join(", "), ids: true });
+	}
+	key("Telegram", telegram.tokenEnv);
+	key("Telegram", telegram.transcription?.apiKeyEnv);
+	key("Telegram", telegram.user?.apiHashEnv);
+	field("Grafana", "modules.grafana.enabled");
+	field("Grafana", "modules.grafana.port", 1024, 65535);
+	key("Grafana", grafana.tokenEnv);
+	field("Browser", "modules.browser.enabled");
+	field("Browser", "modules.browser.headless");
+	key("Browser", browser?.sharedTokenEnv);
+	field("Memory", "memory.enabled");
+	key("Memory", config.memory.embeddingApiKeyEnv);
+	field("HTTP chat", "chat.http.enabled");
+	field("HTTP chat", "chat.http.port", 1024, 65535);
+	key("HTTP chat", config.chat.http.tokenEnv);
+	for (const plugin of external ?? []) {
+		const group = `Plugin · ${plugin.name}`;
+		controls.push({ group, id: `external:${plugin.name}:enabled`, label: "enabled", value: plugin.enabled === true });
+		for (const [option, value] of Object.entries(plugin.options ?? {})) {
+			if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(option)) continue;
+			if (option.endsWith("Env") && isSecretKey(option.slice(0, -3))) key(group, value);
+			if (!isSecretKey(option) && (typeof value === "boolean" || Number.isSafeInteger(value))) {
+				controls.push({ group, id: `external:${plugin.name}:options.${option}`, label: option, value: value as number | boolean });
+			}
+		}
+	}
+	return controls;
+}
+
+function saveSecret(profile: DashboardProfile, name: string, value: string): string {
+	if (!value || value.length > 8192 || /[\x00-\x1f\x7f']/.test(value)) {
+		throw new SettingsEditError(400, "enter a single-line key without control characters or single quotes");
+	}
+	const file = path.join(path.dirname(profile.configPath), ".env");
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > DASHBOARD_MAX_BODY_BYTES)) {
+		throw new SettingsEditError(400, "unsafe .env file");
+	}
+	const target = resolveWritableTarget(profile.profileDir, file);
+	const original = stat ? fs.readFileSync(target, "utf8") : "";
+	const before = parseEnv(original);
+	const pattern = new RegExp(`^[ \\t]*(?:export[ \\t]+)?${name}[ \\t]*=.*$`, "gm");
+	const matches = original.match(pattern) ?? [];
+	const assignment = `${name}='${value}'`;
+	const next = matches.length ? original.replace(pattern, () => assignment) :
+		original + (original && !original.endsWith("\n") ? "\n" : "") + assignment + "\n";
+	const after = parseEnv(next);
+	if (matches.length > 1 || after[name] !== value ||
+		[...new Set([...Object.keys(before), ...Object.keys(after)])].some(k => k !== name && before[k] !== after[k])) {
+		throw new SettingsEditError(400, "cannot safely update this .env layout");
+	}
+	writeFileAtomic(target, next, true);
+	return target;
+}
+
+function planControl(profile: DashboardProfile, control: SettingControl, input: string): PlannedWrite {
+	let value: string | string[] | number | boolean = input.trim();
+	const invalid = new SettingsEditError(400, "invalid setting value");
+	if (control.ids) {
+		const ids = value ? value.split(/[\s,]+/) : [];
+		const pattern = control.label === "allowedChatIds" ? /^-?[1-9]\d{0,15}$/ : /^[1-9]\d{0,15}$/;
+		if (ids.length > 1000 || ids.some(id => !pattern.test(id) || !Number.isSafeInteger(Number(id)))) {
+			throw new SettingsEditError(400, "enter comma-separated Telegram IDs");
+		}
+		value = [...new Set(ids)];
+	} else if (typeof control.value === "boolean") {
+		if (input !== "true" && input !== "false") throw invalid;
+		value = input === "true";
+	} else if (typeof control.value === "number") {
+		value = Number(input);
+		if (!/^-?\d+$/.test(input) || !Number.isSafeInteger(value) ||
+			value < (control.min ?? 0) || value > (control.max ?? 2147483647)) throw invalid;
+	} else if (!value || value.length > MAX_MODEL_SPEC_CHARS || /\s|\0/.test(value) ||
+		findSecretLikeValues({ model: value }, profile.config.config.secrets).length) throw invalid;
+	if (value === control.value) throw new SettingsEditError(400, "setting is unchanged");
+	const file = resolveWritableTarget(profile.profileDir, profile.configPath);
+	const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "{}";
+	let raw: Record<string, unknown>;
+	try {
+		raw = plainObject(JSON.parse(text), "root");
+	} catch {
+		throw new SettingsEditError(400, "cannot edit invalid config JSON");
+	}
+	const candidate = structuredClone(profile.config.config);
+	for (const root of [raw, candidate as unknown as Record<string, unknown>]) {
+		if (!control.id.startsWith("external:")) {
+			setAtPath(root, control.id.split("."), value);
+			continue;
+		}
+		const list = plainObject(root.modules, "modules").external;
+		if (!Array.isArray(list)) throw invalid;
+		const plugins = list.filter(p => isPlainObject(p) && `Plugin · ${p.name}` === control.group);
+		if (plugins.length !== 1) throw invalid;
+		setAtPath(plugins[0], control.id.slice(control.id.lastIndexOf(":") + 1).split("."), value);
+	}
+	validateEffectiveConfig(candidate);
+	for (const [prefix, listener] of [["chat.http", candidate.chat.http], ["modules.grafana", candidate.modules.grafana]] as const) {
+		if (control.id.startsWith(`${prefix}.`) && listener.enabled && !listener.token &&
+			!["127.0.0.1", "::1", "localhost"].includes(listener.host)) {
+			throw new SettingsEditError(400, "set a bearer token before enabling a non-local listener");
+		}
+	}
+	return { kind: "config", file, label: path.basename(file), content: JSON.stringify(raw, null, detectJsonIndent(text)) + "\n" };
 }
 
 function planConfigWrite(profile: DashboardProfile, configText: string): PlannedWrite | undefined {
@@ -922,6 +1092,7 @@ export interface SettingsFlagView {
 }
 
 export interface SettingsView {
+	controls: SettingControl[];
 	agent: { id: string; name: string; profileDir: string; configPath: string; stateDir: string };
 	/** Why editing is disabled, or undefined when it is enabled. */
 	disabledReason?: string;
@@ -977,7 +1148,14 @@ export function loadSettingsView(profile: DashboardProfile): SettingsView {
 	const prompts = PROMPT_KEYS.map((key): SettingsPromptView => {
 		const spec = PROMPT_SPECS[key];
 		const file = spec.path(profile);
-		const raw = readTextFile(file);
+		let insideProfile = false;
+		let raw = "";
+		try {
+			const target = resolveWritableTarget(profile.profileDir, file);
+			if (path.basename(target) === ".env") throw new SettingsEditError(400, "invalid prompt target");
+			insideProfile = true;
+			raw = readTextFile(target);
+		} catch { /* Never display a prompt from outside the profile. */ }
 		const truncated = raw.length > DASHBOARD_MAX_PROMPT_CHARS;
 		return {
 			key,
@@ -985,13 +1163,14 @@ export function loadSettingsView(profile: DashboardProfile): SettingsView {
 			path: file,
 			field: spec.field,
 			exists: fs.existsSync(file),
-			insideProfile: isInsideDirectory(profile.profileDir, file),
+			insideProfile,
 			content: truncated ? raw.slice(0, DASHBOARD_MAX_PROMPT_CHARS) : raw,
 			truncated,
 			originalChars: raw.length,
 		};
 	});
 	return {
+		controls: settingsControls(profile),
 		agent: {
 			id: profile.id,
 			name: profile.name,

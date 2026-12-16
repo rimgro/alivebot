@@ -234,7 +234,7 @@ export interface GramJsClientOptions {
  * (the message names the settings, never a value) and rejects a stored session
  * that GramJS cannot parse with a hint to log in again.
  */
-export function createGramJsClient(options: GramJsClientOptions): TelegramUserClient {
+export function createGramJsClient(options: GramJsClientOptions): GramJsUserClient {
 	const apiId = options.apiId;
 	const apiHash = (options.apiHash ?? "").trim();
 	if (!Number.isSafeInteger(apiId) || apiId <= 0 || !apiHash) {
@@ -272,7 +272,8 @@ class GramJsUserClient implements TelegramUserClient {
 		this.#client = new TelegramClient(this.#session, options.apiId, options.apiHash, {
 			connectionRetries: 1,
 			requestRetries: 1,
-			autoReconnect: false,
+			autoReconnect: true,
+			floodSleepThreshold: 0,
 			retryDelay: 1_000,
 			deviceModel: "alive",
 			systemVersion: "alive",
@@ -409,6 +410,40 @@ class GramJsUserClient implements TelegramUserClient {
 			throw new TelegramUserError("unexpected", "Telegram не подтвердил вход: попробуй войти заново");
 		}
 		return toIdentity(authorization.user);
+	}
+
+	async dialogs(allowed: string[] | "operator") {
+		const chats = [];
+		const pending = allowed === "operator" ? undefined : new Set(allowed.map(id => id.toLowerCase()));
+		if (pending?.size === 0) return [];
+		for await (const dialog of this.#client.iterDialogs({})) {
+			const id = dialog.id?.toString();
+			if (!id || id === "777000") continue;
+			const entity = dialog.entity;
+			const alias = entity && "username" in entity && entity.username ? `@${entity.username.toLowerCase()}` : "";
+			if (pending) {
+				const match = pending.delete(id);
+				if (!(alias && pending.delete(alias)) && !match) continue;
+			}
+			const peer = dialog.inputEntity;
+			chats.push({
+				id, name: dialog.title ?? id,
+				read: async (limit: number, after?: number) => {
+					const messages = await this.#client.getMessages(peer, {
+						limit, ...(after === undefined ? {} : { reverse: true, minId: after }),
+					});
+					return messages.map(m => ({
+						id: m.id, sender: m.senderId?.toString(), out: !!m.out, date: m.date,
+						text: m.message || (m.media ? `[${m.media.className}]` : "[service]"),
+					}));
+				},
+				send: async (message: string) => (await this.#client.sendMessage(peer, {
+					message, formattingEntities: [], linkPreview: false,
+				})).id,
+			});
+			if (pending && !pending.size) break;
+		}
+		return chats;
 	}
 
 	async me(): Promise<TelegramUserIdentity> {

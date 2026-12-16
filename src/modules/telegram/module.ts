@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TelegramConfig, TelegramTranscriptionConfig } from "../../config.js";
+import { SecretIntake } from "./secret-intake.js";
+import { TelegramVault } from "./vault.js";
 import { MAX_TRANSCRIPTION_RETRIES } from "../../config.js";
 import { findManagedBotRequest, managedBotRequestStatus, validateAgentId, type ManagedAgent } from "../../agents.js";
 import {
@@ -274,6 +276,14 @@ export class TelegramModule implements AliveModule {
 	private typingMaxMsValue = 5 * 60_000;
 	/** #264 step B2: approval cards for the MCP proxy, undefined when disabled. */
 	private mcpConfirmation?: TelegramMcpConfirmation;
+	private intake?: SecretIntake;
+	private vault?: TelegramVault;
+
+	private transcriptionKey(name: string) {
+		try {
+			return (this.vault?.read(name) ?? process.env[name])?.trim();
+		} catch { return undefined; }
+	}
 	private readonly counters = { updates: 0, inbound: 0, outbound: 0, errors: 0 };
 	/** Debounced edit bursts, keyed by `${chatId}:${messageId}`. */
 	private readonly pendingEdits = new Map<string, PendingEditBatch>();
@@ -355,6 +365,17 @@ export class TelegramModule implements AliveModule {
 		this.resetOnTokenChange(ctx, token);
 		this.resetStaleTranscriptionQuota(ctx);
 		this.api = new TelegramApi({ token, apiBase: this.config.apiBase });
+		if (this.config.secretIntake) {
+			try {
+				this.vault = new TelegramVault(this.config.secretIntake, ctx.paths.stateDir);
+				this.intake = new SecretIntake(this.config.secretIntake, token, this.api, ctx);
+				await this.intake.start();
+			} catch {
+				this.intake?.stop();
+				this.intake = undefined;
+				ctx.log.error("Secret intake unavailable: check vault key and loopback port");
+			}
+		}
 		// #264 step B2: only with an explicit option. Absent means no timer and
 		// no ticket-directory read, exactly as before the feature existed.
 		this.mcpConfirmation = createTelegramMcpConfirmation(this.config.mcpConfirmation, {
@@ -475,6 +496,8 @@ export class TelegramModule implements AliveModule {
 		this.stopped = true;
 		this.abort.abort();
 		this.mcpConfirmation?.stop();
+		this.intake?.stop();
+		this.intake = undefined;
 		this.mcpConfirmation = undefined;
 		if (this.managedSweep) clearInterval(this.managedSweep);
 		this.managedSweep = undefined;
@@ -522,6 +545,7 @@ export class TelegramModule implements AliveModule {
 								: "connected";
 		return {
 			configured: Boolean(this.api),
+			secretIntake: Boolean(this.intake),
 			polling: Boolean(this.pollPromise),
 			pollingBlocked: conflict !== undefined,
 			state: moduleState,
@@ -547,7 +571,7 @@ export class TelegramModule implements AliveModule {
 				configured:
 					this.config.transcription.enabled &&
 					Boolean(this.config.transcription.apiKeyEnv) &&
-					Boolean(process.env[this.config.transcription.apiKeyEnv]?.trim()),
+					Boolean(this.transcriptionKey(this.config.transcription.apiKeyEnv)),
 				provider: "groq",
 				model: this.config.transcription.model,
 				retries: this.config.transcriptionRetries,
@@ -1661,7 +1685,7 @@ export class TelegramModule implements AliveModule {
 		if (!config.apiKeyEnv) {
 			return { status: "disabled", reasonClass: "disabled", reason: "modules.telegram.transcription.apiKeyEnv is empty" };
 		}
-		const apiKey = process.env[config.apiKeyEnv]?.trim();
+		const apiKey = this.transcriptionKey(config.apiKeyEnv);
 		if (!apiKey) {
 			return { status: "not_configured", reasonClass: "not_configured", reason: `set ${config.apiKeyEnv} in the host environment` };
 		}
