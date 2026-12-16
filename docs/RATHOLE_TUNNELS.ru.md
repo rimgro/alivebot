@@ -22,6 +22,16 @@
 | sre_devops      | https://tungnetwork.ftp.sh:4326          | 127.0.0.1:14326      | 4326       |
 | researcher      | https://tungnetwork.ftp.sh:4327          | 127.0.0.1:14327      | 4327       |
 | dashboard       | https://tungnetwork.ftp.sh:7777          | 127.0.0.1:14777      | 7777       |
+| main: секреты   | https://tungnetwork.ftp.sh:4339/secret   | 127.0.0.1:14339      | 4339       |
+
+`alive-secret` (vpn3 → ts): `/etc/nginx/conf.d/alive-secret.conf` публикует только
+`/secret`, проверяет сертификат внутреннего TLS-сервера по `/etc/nginx/alive-secret.crt`
+и имени `alive-secret.internal`. На ts `modules.telegram.secretIntake.tlsDir`
+указывает на `~/.config/alive/intake` (абсолютным путём), где лежат `secret.crt`,
+`secret.key` и отдельный `vault.key`. При продлении внутреннего сертификата обновите
+публичную копию на vpn3, проверьте `nginx -t`, перезагрузите nginx и сервис main.
+Не переносите приватные ключи на vpn3. Для проверки: GET `/secret` → 200,
+POST без подписанных данных → 403, GET `/` → 404. См. `TELEGRAM.md`.
 
 Публичный порт совпадает с локальным портом сервиса — так проще не путать.
 
@@ -42,8 +52,55 @@
 **ts** (AMELIA-PC, WSL, клиент):
 
 - `/usr/local/bin/rathole`
-- `/etc/rathole/client.toml` — `remote_addr = "153.52.66.88:23333"` (по IP, чтобы не зависеть от DNS/fake-ip)
+- `/etc/rathole/client.toml` — `remote_addr = "201.10.87.33:23333"` (по IP, чтобы не зависеть от DNS/fake-ip)
 - `rathole-client.service` (`enabled`)
+- в mihomo есть правило `IP-CIDR,201.10.87.33/32,DIRECT,no-resolve`, иначе control-канал рэтхоула уходил бы в сам VPN
+
+> **Важно (2026-11-03).** Основной IPv4 сервера `153.52.66.88` заблокирован на уровне аплинка
+> (все порты + ICMP), поэтому туннель на него с `ts` уходил в `i/o timeout` тысячами строк в логе.
+> На vpn2 есть второй «чистый» адрес `201.10.87.33` (алиас `ens3:0`, на него же смотрит A-запись
+> `tungnetwork.ftp.sh`), и с него `:23333` доступен. Клиент переведён на него — все шесть control-каналов
+> (`alive-main`, `-developer`, `-slava-manager`, `-sre_devops`, `-researcher`, `-dashboard`) поднимаются.
+> Если адрес снова заблокируют — менять только `remote_addr` в `client.toml` (сервис перечитывает конфиг сам).
+
+> **Важно (2026-11-23): переезд на vpn3.** A-запись `tungnetwork.ftp.sh` теперь смотрит на
+> `94.159.99.61` (vpn3; второй адрес — `94.159.98.47`). `rathole-server`, nginx и TLS-сертификат
+> живут на vpn3, поэтому клиент на `ts` должен подключаться к vpn3, а не к vpn2.
+>
+> Прямой доступ с домашнего ISP к `94.159.98.47/94.159.99.61:23333` сейчас блокируется
+> (`i/o timeout`), поэтому на vpn2 поднят прозрачный TCP-relay:
+> `201.10.87.33:23338 -> 94.159.98.47:23333` (systemd `rathole-vpn3-relay.socket` +
+> `rathole-vpn3-relay.service`, `systemd-socket-proxyd`). На `ts` в `/etc/rathole/client.toml`:
+> `remote_addr = "201.10.87.33:23338"`; в mihomo для `201.10.87.33` уже есть `DIRECT`.
+>
+> ```bash
+> # vpn2: relay жив
+> systemctl status rathole-vpn3-relay.socket rathole-vpn3-relay.service
+> ss -ltnp | grep 23338
+> # vpn3: все шесть сервисов слушают localhost
+> ss -ltnp | grep -E '1432[3-7]|14777'
+> # снаружи (не с ts через VPN): 200/303; 4326 = 502, если sre_devops не запущен
+> for p in 4323 4324 4325 4326 4327 7777; do
+>   curl -sS -m 15 --resolve tungnetwork.ftp.sh:$p:94.159.99.61 \
+>     -o /dev/null -w "$p: %{http_code}\n" https://tungnetwork.ftp.sh:$p/browser
+> done
+> ```
+>
+> Если проверять публичный пульт **с самого `ts`** через mihomo, `tungnetwork.ftp.sh` может уйти
+> в ноду `TCP CDN BYPASS`, а на vpn2 `/etc/hosts` маппит этот домен в `127.0.0.1` — получится `502`.
+> Снаружи (телефон, другой сервер) те же URL отвечают `200`. Это не проблема rathole, а особенность
+> CDN-ноды и `/etc/hosts` на vpn2; для проверки используйте `--resolve` на IP vpn3 или внешнюю машину.
+>
+> `win-27016` пока остаётся на vpn2 (`rathole-host.service` в WSL рабочей машины); сервер vpn3
+> содержит этот сервис в конфиге, но клиент к нему ещё не переключён.
+
+> **Важно (2026-12-03): снова напрямую на vpn3.** Прямой доступ с домашнего ISP к
+> `94.159.98.47:23333` восстановился, а relay `201.10.87.33:23338` начал отдавать `early eof`
+> (при этом TCP-порт открывался). `ts` переведён обратно на
+> `remote_addr = "94.159.98.47:23333"`; все шесть control-каналов поднимаются, лог перестал
+> флудить `no route to host`. В mihomo добавлено `IP-CIDR,94.159.98.47/32,DIRECT,no-resolve`
+> (правило для `201.10.87.33` оставлено на случай возврата на relay). Если прямой маршрут опять
+> пропадёт — вернуть `remote_addr = "201.10.87.33:23338"`.
 
 ## Dashboard
 

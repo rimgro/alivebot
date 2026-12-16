@@ -54,6 +54,7 @@ export interface TelegramApiOptions {
 }
 
 export interface SendMessageParams {
+	protect_content?: boolean;
 	chat_id: string | number;
 	text: string;
 	message_thread_id?: number;

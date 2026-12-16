@@ -39,7 +39,7 @@ export function validateSecretsConfig(value: SecretsConfig): SecretsConfig {
 	return { maskEnv: value.maskEnv, extraPatterns };
 }
 
-const ENV_SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASS|KEY|CREDENTIAL)/i;
+const ENV_SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASS|KEY|CREDENTIAL|API_?HASH)/i;
 /** Values shorter than this get the generic `custom` label instead of a type. */
 const SHORT_SECRET_LENGTH = 8;
 

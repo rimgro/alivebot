@@ -276,7 +276,12 @@ form.settings legend { color: var(--muted); font-size: 11px; text-transform: upp
 label.field { display: block; margin: 0 0 14px; }
 label.field .label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 label.field .path { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; margin-top: 3px; word-break: break-all; }
-textarea, input[type=text] {
+.module { border-bottom: 1px solid var(--line); background: var(--panel); padding: 12px 16px; }
+.module summary { cursor: pointer; color: var(--link); }
+.control { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) 100px; gap: 10px; align-items: center; margin-top: 12px; }
+.control label { overflow-wrap: anywhere; }
+@media(max-width:600px) { .control { grid-template-columns: 1fr auto; } .control label { grid-column: span 2; } }
+textarea, input[type=text], .control input, .control select {
   width: 100%;
   background: var(--bg);
   color: var(--text);
@@ -746,7 +751,9 @@ export function renderAgentPage(detail: AgentDetail, context: RenderContext): st
 <tr><th>pid</th><td class="mono">${summary.pid === undefined ? "—" : masker.num(summary.pid)}</td><th>config</th><td class="mono">${masker.text(summary.configPath)}</td></tr>
 </table>
 
-<h2>cost / run trend (last ${masker.num(detail.trend.days.length)} days)</h2>
+<h2 id="spend">cost / run trend (last ${masker.num(detail.trend.days.length)} days)</h2>
+<p class="sub">${[7,14,30,90].map(days => days === detail.trend.days.length ? `<strong>${days}d</strong>` : `<a href="?days=${days}#spend">${days}d</a>`).join(" · ")}</p>
+<div class="mono">${masker.text(formatCost(detail.trend.totalCost))} · ${masker.num(detail.trend.totalRuns)} runs · ${masker.text(formatCost(detail.trend.totalCost / detail.trend.days.length))} / day</div>
 ${renderCostTrend(detail.trend, masker)}
 
 <h2>timeline (newest first)</h2>
@@ -1149,6 +1156,7 @@ export interface SettingsRenderOptions {
 	csrfToken: string;
 	/** Set after a successful POST redirect (`?saved=1`). */
 	saved?: boolean;
+	activeControl?: string;
 }
 
 function renderBackupList(view: SettingsView, masker: Masker): string {
@@ -1192,8 +1200,26 @@ export function renderSettingsPage(
 		? `<p class="note">config is read-only here: ${masker.text(view.configDisabledReason)}</p>`
 		: "";
 	const savedNote = options.saved
-		? `<p class="saved">saved. The previous version of every changed file was copied to <span class="mono">${masker.text(view.backupsDir)}</span> (the newest 20 per file are kept).</p>`
+		? `<p class="saved">saved. Settings reloaded from disk. Restart the agent to apply runtime changes.</p>`
 		: "";
+	const modules = [...new Set(view.controls.map(item => item.group))].map(group => {
+		const fields = view.controls.filter(item => item.group === group);
+		const enabled = fields.find(item => item.label === "enabled");
+		return `<details class="module"${fields.some(field => field.id === options.activeControl) ? " open" : ""}><summary>${masker.text(group)} ${enabled ? `<span class="sub"> · ${enabled.value ? "on" : "off"}</span>` : ""}</summary>
+${group === "Telegram" ? `<p class="note">Separate numeric IDs with commas. Empty allowedChatIds permits every chat the bot can see.</p>` : ""}
+${fields.map(item => {
+			const id = `setting-${view.controls.indexOf(item)}`;
+			const attrs = `id="${id}" name="value"${item.ids ? "" : " required"}${(item.secret ? disabled : configDisabled) ? " disabled" : ""}`;
+			const input = item.secret ? `<input ${attrs} type="password" maxlength="8192" autocomplete="new-password" placeholder="${item.configured ? "Set in .env · replace" : "Not set in .env"}">`
+				: typeof item.value === "boolean" ? `<select ${attrs}>${[true,false].map(v => `<option value="${v}"${v === item.value ? " selected" : ""}>${v ? "on" : "off"}</option>`).join("")}</select>`
+				: `<input ${attrs} type="${typeof item.value === "number" ? "number" : "text"}" ${item.min !== undefined ? `min="${item.min}" max="${item.max}"` : ""} value="${masker.text(String(item.value))}">`;
+			return `<form class="control" method="post" action="${settingsHref(view.agent.id, masker)}">
+<input type="hidden" name="csrf" value="${masker.text(options.csrfToken)}">
+<input type="hidden" name="control" value="${masker.text(item.id)}">
+<label for="${id}" class="mono">${masker.text(item.label)}</label>${input}
+<button type="submit"${(item.secret ? disabled : configDisabled) ? " disabled" : ""}>${item.secret ? "set key" : "save"}</button></form>`;
+		}).join("")}</details>`;
+	}).join("");
 	const flags = view.flags.map((flag) => `<tr>
 <th class="mono">${masker.text(flag.path)}</th>
 <td>${masker.text(flag.label)}</td>
@@ -1210,7 +1236,7 @@ export function renderSettingsPage(
 		const rows = Math.min(Math.max(prompt.content.split("\n").length + 2, 8), 30);
 		return `<label class="field">
 <span class="label">${masker.text(prompt.label)}</span>
-<textarea name="${masker.text(prompt.field)}" rows="${rows}" spellcheck="false"${disabled ? " disabled" : ""}>${masker.text(prompt.content)}</textarea>
+<textarea name="${masker.text(prompt.field)}" rows="${rows}" spellcheck="false"${disabled || !prompt.insideProfile || prompt.truncated ? " disabled" : ""}>${masker.text(prompt.content)}</textarea>
 <span class="path">${masker.text(prompt.path)}</span>
 ${missing}${outside}${truncated}
 </label>`;
@@ -1219,7 +1245,11 @@ ${missing}${outside}${truncated}
 <p class="sub mono">${masker.text(view.agent.id)} · ${masker.text(view.agent.profileDir)}</p>
 <p class="sub"><a href="${agentHref(view.agent.id, masker)}">← back to agent</a> · this is the dashboard's only write path</p>
 ${savedNote}${disabledNote}
+<h2>modules & keys</h2>
+<p class="note">Save one field at a time. Keys replace the named variable in this profile’s .env (0600). Values are never prefilled or backed up. Restart the agent after changes.</p>
+${modules}
 
+<details><summary>Effective permissions</summary>
 <h2>effective permissions</h2>
 <table class="kv">
 <tr><th>model</th><td class="mono">${masker.text(view.model || "(default from pi settings)")}</td></tr>
@@ -1228,7 +1258,9 @@ ${savedNote}${disabledNote}
 <table class="mini">
 ${flags}
 </table>
+</details>
 
+<details><summary>Advanced · JSON & prompts</summary>
 <h2>config</h2>
 <p class="note">the JSON below is the editable subset of <span class="mono">${masker.text(view.agent.configPath)}</span>: only fields that differ from the effective config are written. Unknown fields are rejected. Secrets (tokens, API keys) are never editable here — keep them in <span class="mono">.env</span> next to the config and reference them with <span class="mono">*Env</span> field names.</p>
 
@@ -1251,9 +1283,10 @@ ${promptFields}
 </fieldset>
 <button type="submit"${disabled ? " disabled" : ""}>save settings</button>
 </form>
+</details>
 
 <h2>backups</h2>
-<p class="note">before every write the previous version is copied to <span class="mono">${masker.text(view.backupsDir)}</span>; the newest 20 backups per file are kept. The newest 10 are listed here.</p>
+<p class="note">config and prompt edits are backed up to <span class="mono">${masker.text(view.backupsDir)}</span>; the newest 20 backups per file are kept. The newest 10 are listed here.</p>
 ${renderBackupList(view, masker)}`;
 	return layout(masker, `${view.agent.name} settings`, body, [
 		`<a href="/">agents</a>`,

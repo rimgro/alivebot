@@ -2741,6 +2741,40 @@ async function main(): Promise<void> {
 			body: "csrf=x",
 		});
 		check("POST to an unknown agent settings route is 404", missingSettingsPost.status === 404, missingSettingsPost.status);
+		const month = await fetch(`${baseUrl}/agent/editor?days=30`);
+		check("spend history supports a 30 day window", (await month.text()).includes("last 30 days"));
+		const foreign = await fetch(settingsUrl, {
+			method: "POST", headers: { origin: "https://foreign.example" },
+			body: new URLSearchParams({ csrf: await csrfFromPage(), control: "modules.telegram.enabled", value: "true" }),
+			redirect: "manual",
+		});
+		check("loopback rejects foreign origins even with a valid token", foreign.status === 403);
+		const edit = async (control: string, value: string) => postSettings({ csrf: await csrfFromPage(), control, value });
+		const chats = await edit("modules.telegram.allowedChatIds", "-100123, 123, 123");
+		check("Telegram chat IDs round-trip and deduplicate", chats.status === 303 &&
+			reloadProfile("editor").config.config.modules.telegram.allowedChatIds.join(",") === "-100123,123");
+		check("saved section reopens", (await (await fetch(new URL(chats.headers.get("location") ?? "/", baseUrl))).text())
+			.includes('class="module" open><summary>Telegram'));
+		check("out of range module port rejected", (await edit("modules.grafana.port", "65536")).status === 400);
+		check("module form saves", (await edit("modules.grafana.port", "4329")).status === 303 &&
+			reloadProfile("editor").config.config.modules.grafana.port === 4329);
+		const key = "secret:GROQ_API_KEY";
+		const envFile = path.join(editorDir, ".env");
+		fs.writeFileSync(envFile, "OTHER=keep\nGROQ_API_KEY=old\n");
+		check("reject arbitrary env writes", (await edit("secret:NODE_OPTIONS", "test")).status === 400);
+		check("reject env injection", (await edit(key, "key\nOTHER=changed")).status === 400);
+		const secret = "private-example-$&-#-value";
+		check("rotate key privately", (await edit(key, secret)).status === 303 &&
+			readText(envFile) === `OTHER=keep\nGROQ_API_KEY='${secret}'\n` &&
+			(fs.statSync(envFile).mode & 0o777) === 0o600);
+		const refreshed = await (await fetch(settingsUrl)).text();
+		check("only key presence returns to browser", refreshed.includes("Set in .env") && !refreshed.includes("private-example"));
+		check("key absent from config and backups", !readText(path.join(editorDir, "alive.config.json")).includes(secret) &&
+			!fs.readdirSync(editorBackupDir).some(name => name.startsWith(".env-")));
+		fs.unlinkSync(envFile);
+		fs.symlinkSync(editorSoulFile, envFile);
+		check("reject symlinked env file", (await edit(key, secret)).status === 400);
+		fs.unlinkSync(envFile);
 	} finally {
 		await dashboard.close();
 	}

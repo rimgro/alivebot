@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { readJson } from "./util.js";
+import { validateIntake, type SecretIntakeConfig } from "./modules/telegram/vault.js";
 import {
 	applySecretEnv,
 	collectSecretEnv,
@@ -691,6 +692,7 @@ export interface TelegramConfig {
 	 * block, which is disabled; the bot above is unaffected either way.
 	 */
 	user?: TelegramUserConfig;
+	secretIntake?: SecretIntakeConfig;
 	/**
 	 * #264: MCP-aware proxy that lets a sandboxed agent use the host's Telegram
 	 * account through a narrow HTTP channel. Disabled and silent by default;
@@ -776,6 +778,7 @@ export function validateTelegramConfig(value: TelegramConfig): TelegramConfig {
 		);
 	}
 	if (value.user !== undefined) value.user = validateTelegramUserConfig(value.user);
+	if (value.secretIntake !== undefined) validateIntake(value.secretIntake);
 	if (value.mcpConfirmation !== undefined) {
 		value.mcpConfirmation = validateTelegramMcpConfirmationRuntimeConfig(value.mcpConfirmation);
 	}
@@ -1242,7 +1245,7 @@ export const DEFAULT_CONFIG: AliveConfig = {
 		allowlist: [
 			"read", "write", "edit", "bash", "grep", "find", "ls", "file", "sandbox_control", "browser", "web_search",
 			"send_message", "message_agent", "idle", "sleep", "notifications", "remind", "list_reminders", "cancel_reminder",
-			"note", "retain", "memory", "journal", "history", "close_thread", "status", "dashboard",
+			"note", "retain", "memory", "journal", "history", "close_thread", "status", "dashboard", "telegram_user", "secret_request",
 		],
 		// Compact catalog is opt-in (#69): the default prompt and active tool set
 		// stay exactly as they were before the feature existed.

@@ -20,6 +20,7 @@ import { EventStore } from "../store/events.js";
 import { HistoryStore } from "../store/history.js";
 import { Outbox } from "../store/outbox.js";
 import { renderIdleEvents } from "../runtime/prompt.js";
+import { testSecretIntake } from "./secret-intake-test.js";
 
 let failures = 0;
 
@@ -447,5 +448,6 @@ section("telegram outbound against a fake Bot API");
 	}
 }
 
+await testSecretIntake();
 process.stdout.write(failures === 0 ? "\nALL SECRET TESTS PASSED\n" : `\n${failures} SECRET TEST(S) FAILED\n`);
 process.exitCode = failures === 0 ? 0 : 1;

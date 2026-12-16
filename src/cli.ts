@@ -421,6 +421,20 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
 			case "telegram": {
 				return await telegramCommand(cwd, flags, positionals);
 			}
+			case "secrets": {
+				const loaded = loadForCli(flags, { migrateSecrets: false });
+				const settings = loaded.config.modules.telegram.secretIntake;
+				if (!settings) throw new Error("Configure modules.telegram.secretIntake first");
+				const { TelegramVault } = await import("./modules/telegram/vault.js");
+				const vault = new TelegramVault(settings, loaded.paths.stateDir);
+				const [action, name] = positionals;
+				if (action === "list") {
+					process.stdout.write(`${JSON.stringify(vault.list())}\n`);
+				} else if (action === "remove" && name) {
+					vault.remove(name);
+				} else throw new Error("usage: alive secrets list | remove NAME");
+				return 0;
+			}
 			case "telegram-mcp": {
 				return await telegramMcpCommand(flags, positionals);
 			}
@@ -2012,17 +2026,20 @@ async function telegramCommand(
 	flags: Record<string, string | boolean>,
 	positionals: string[],
 ): Promise<number> {
-	const config = loadForCli(flags);
 	const sub = positionals[0] ?? "me";
+	const personal = ["login", "logout", "user-status", "user-key", "user-dialogs"].includes(sub);
+	const config = loadForCli(flags, { migrateSecrets: !personal });
 	const moduleConfig = config.config.modules.telegram;
 
 	// Personal MTProto account (#248): local state only, no bot token involved.
 	// Imported on demand so every other command stays independent of (and does
 	// not pay the startup cost of) the MTProto library.
-	if (sub === "login" || sub === "logout" || sub === "user-status") {
-		const { telegramUserLogin, telegramUserLogout, telegramUserStatus } = await import(
+	if (personal) {
+		const { telegramUserLogin, telegramUserLogout, telegramUserStatus, telegramUserKey, telegramUserDialogs } = await import(
 			"./modules/telegram/user/cli.js"
 		);
+		if (sub === "user-key") return await telegramUserKey(config);
+		if (sub === "user-dialogs") return await telegramUserDialogs(config);
 		if (sub === "login") return await telegramUserLogin({ config });
 		if (sub === "logout") return await telegramUserLogout({ config });
 		return await telegramUserStatus({ config, json: flagBool(flags, "json") });
@@ -2412,6 +2429,8 @@ usage:
   alive config [show] [--json]                 effective config with secrets redacted
   alive config migrate-secrets [--dry-run] [--json]
                                               move plaintext config secrets into .env
+  alive secrets list                         list encrypted profile secret names
+  alive secrets remove NAME                  delete an encrypted profile secret
   alive init                                  create alive.config.json + SOUL.md
   alive run [--foreground|--once] [--force] [--verbose]
                                               start the default agent in the background
@@ -2487,6 +2506,8 @@ usage:
   alive telegram login                        log in as your personal account (MTProto, TTY only;
                                               reads the code and 2FA password without echo)
   alive telegram logout                       revoke the session locally (and on the server when possible)
+  alive telegram user-key                     store api_hash via hidden terminal input in profile .env
+  alive telegram user-dialogs                 list dialog IDs in the operator terminal
   alive telegram user-status [--json]         offline state of modules.telegram.user: readiness,
                                               session presence and the logged-in identity
   alive browser setup [--engine chrome|fortress] [--shared-url PRIVATE_ORIGIN | --cdp-env ENV_NAME | --executable-env ENV_NAME] [--launch-mode auto|driver|native] [--public-url HTTPS_ORIGIN] [--headless true|false] [--sign-origins ORIGIN,...]
