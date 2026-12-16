@@ -29,6 +29,7 @@ import {
 } from "./provider-diag.js";
 import type { RunHandle, ToolDeps } from "./tools.js";
 import type { ToolAbortGate } from "./tool-abort.js";
+import type { ToolBackgroundRegistry } from "./tool-background.js";
 
 /**
  * A prompt may be retried only when the failure happened before any tool ran or
@@ -128,6 +129,7 @@ export interface AgentRunnerDeps {
 	 * every active tool is wrapped and can be aborted without touching the run.
 	 */
 	toolAbortGate?: ToolAbortGate;
+	toolBackground?: ToolBackgroundRegistry;
 }
 
 /**
@@ -759,6 +761,7 @@ export class AgentRunner {
 					// Re-wrap right before each model step: a tool activated during the
 					// previous step (e.g. by the tool registry) must also be abortable.
 					this.deps.toolAbortGate?.wrapAgent(this.session.agent);
+					this.deps.toolBackground?.wrapAgent(this.session.agent);
 					const turnsBeforePrompt = run.turns;
 					const toolCallsBeforePrompt = this.toolCallsThisRun;
 					await withRetries(

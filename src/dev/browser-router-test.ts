@@ -44,7 +44,15 @@ const pages: Array<EventEmitter & Record<string, any>> = [];
 const router = new BrowserRouter({ port: 0, publicUrl: "https://phone.test", minActionIntervalMs: 0, minNavigationIntervalMs: 0 }, {
 	launch: async directory => {
 		profiles.push(directory);
-		const page = Object.assign(new EventEmitter(), { title: async () => "Fixture", url: () => "https://fixture.test/", isClosed: () => false, frames: () => [page], locator: () => ({ count: async () => 0 }), mouse: { up: async () => {} }, screenshot: async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]) });
+		const page = Object.assign(new EventEmitter(), { evaluate: async (fn: unknown, arg?: unknown) => { const __doc = { title: "Fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false });  return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }, title: async () => "Fixture", url: () => "https://fixture.test/", isClosed: () => false, frames: () => [page], locator: () => ({ count: async () => 0 }), mouse: { up: async () => {} }, screenshot: async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]) });
 		pages.push(page);
 		const context = Object.assign(new EventEmitter(), { pages: () => [page], setDefaultTimeout: () => {}, close: async () => context.emit("close") });
 		return context as unknown as BrowserContext;
@@ -141,7 +149,15 @@ try {
 	}
 	const expiring = new BrowserRouter({ port: 0, publicUrl: origin, handoffTtlMs: 1000 }, {
 		launch: async () => {
-			const page = Object.assign(new EventEmitter(), { title: async () => "Fixture", url: () => "https://fixture.test/", isClosed: () => false, frames: () => [page], locator: (selector: string) => ({ count: async () => selector.includes("#challenge-form") ? 1 : 0, nth: () => ({ isVisible: async () => true }) }), mouse: { up: async () => {} } });
+			const page = Object.assign(new EventEmitter(), { evaluate: async (fn: unknown, arg?: unknown) => { const __doc = { title: "Fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false }); if (selector === "#challenge-form") return [el()]; if (selector.includes("#challenge-form button") || selector.includes("#challenge-form input")) return [el()]; return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }, title: async () => "Fixture", url: () => "https://fixture.test/", isClosed: () => false, frames: () => [page], locator: (selector: string) => ({ count: async () => selector.includes("#challenge-form") ? 1 : 0, nth: () => ({ isVisible: async () => true }) }), mouse: { up: async () => {} } });
 			const context = Object.assign(new EventEmitter(), { pages: () => [page], setDefaultTimeout: () => {}, close: async () => context.emit("close") });
 			return context as unknown as BrowserContext;
 		},

@@ -40,7 +40,15 @@ class FakePage extends EventEmitter {
 	viewportSize() { return { width: 900, height: 720 }; }
 	async title() { return "Download fixture"; }
 	async goto(url: string) { this.address = url; }
-	async evaluate<T>(fn: (...args: unknown[]) => T, arg?: unknown): Promise<T> { return fn(arg); }
+	async evaluate(fn: unknown, arg?: unknown): Promise<unknown> { const __doc = { title: "Download fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false });  return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }
 	locator(selector: string) {
 		const text = () => this.text;
 		const target = {

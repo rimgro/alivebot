@@ -341,6 +341,12 @@ export class ToolAbortGate {
 
 	/** Wrap one pi tool. Idempotent across repeated agent-state refreshes. */
 	wrapTool<T extends AbortableTool>(tool: T): T {
+		// A tool already wrapped by the background registry (which wraps this
+		// gate inside it) must not be re-wrapped outside the registry on the
+		// per-step refresh: the registry's marker survives spreads, and its
+		// detached task keeps this gate's execution active so an operator
+		// abort can still reach a backgrounded job.
+		if ((tool as unknown as Record<symbol, unknown>)[Symbol.for("alive.toolBackgroundWrapped")] === true) return tool;
 		if (this.wrapped.has(tool)) return tool;
 		const gate = this;
 		const wrapped = {

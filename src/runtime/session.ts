@@ -23,6 +23,7 @@ import { ALIVE_TOOL_NAMES, createAliveTools, type CompactToolBridge, type Compac
 import { SandboxManager } from "../sandbox/manager.js";
 import { createSandboxTools } from "../sandbox/tools.js";
 import type { ToolAbortGate } from "./tool-abort.js";
+import type { ToolBackgroundRegistry } from "./tool-background.js";
 
 export interface AgentBuildResult {
 	session: AgentSession;
@@ -53,6 +54,8 @@ export interface BuildAgentOptions {
 	sandbox?: SandboxManager;
 	/** Operator abort of the current tool (#164), shared across context resets. */
 	toolAbortGate?: ToolAbortGate;
+	/** Background offload for long calls, shared across context resets. */
+	toolBackground?: ToolBackgroundRegistry;
 }
 
 /**
@@ -334,13 +337,24 @@ export async function buildAgent(options: BuildAgentOptions): Promise<AgentBuild
 			// it from the same call id and signal).
 			const toolCallId = `compact_${callSeq}_${name}`;
 			const context = session.extensionRunner.createToolContext(toolCallId, signal);
+			// Hidden tools bypass agent.state.tools wrapping, so the shared
+			// background registry wraps the definition call directly (same job
+			// counter as active tools). Without a registry this is unchanged.
+			const registry = options.toolBackground;
+			if (registry) return registry.wrapCall(name, params, signal, (combined) => definition.execute(toolCallId, params, combined, undefined, context));
 			return definition.execute(toolCallId, params, signal, undefined, context);
 		};
 	}
 	// Wrap every active tool (built-ins, alive tools and sandbox tools) so the
 	// operator can abort exactly the call that is running (#164). The runtime
 	// re-wraps before each model step for tools activated later.
+	// Wrap order is deliberate: abort gate first (inside), background registry
+	// second (outside). The registry then races the gate-wrapped call, so a
+	// backgrounded job stays reachable by operator abort (the gate execution
+	// only ends when the underlying call settles), and the registry marker
+	// keeps the agent-runner's per-step re-wraps idempotent.
 	options.toolAbortGate?.wrapAgent(session.agent);
+	options.toolBackground?.wrapAgent(session.agent);
 
 	if (compactCatalog) {
 		log.info("compact tool catalog active", {

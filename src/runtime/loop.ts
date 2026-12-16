@@ -50,6 +50,7 @@ import { buildAgent, readSoul } from "./session.js";
 import { hasWakeWorthyPending, WakeScheduler } from "./wake.js";
 import { SandboxManager } from "../sandbox/manager.js";
 import { ToolAbortGate } from "./tool-abort.js";
+import { ToolBackgroundRegistry } from "./tool-background.js";
 import { WorkerManager } from "../workers/manager.js";
 import { DashboardTool } from "../dashboard/tool.js";
 import type { RunHandle, ToolDeps } from "./tools.js";
@@ -116,6 +117,7 @@ export class AliveRuntime {
 	private runs!: RunLog;
 	private runEvents!: RunEventLog;
 	private toolAbort!: ToolAbortGate;
+	private toolBackground!: ToolBackgroundRegistry;
 	private runner!: AgentRunner;
 	private sandbox?: SandboxManager;
 	private workers?: WorkerManager;
@@ -207,6 +209,12 @@ export class AliveRuntime {
 			currentRunId: () => this.currentRun?.id,
 			onStateChange: () => this.writeState(true),
 		});
+		this.toolBackground = new ToolBackgroundRegistry({
+			thresholdMs: this.config.config.tools.backgroundAfterMs ?? 30_000,
+			ingest: (event) => this.store.append(event),
+			log: this.log.child("tool-background"),
+			mask: (text) => maskSecrets(text, this.config.config.secrets),
+		});
 		// The idle-wake gate (#116): a run starts only when there is something to
 		// do, so an empty idle interval costs an inbox check, not a model call.
 		this.wake = new WakeScheduler({
@@ -277,6 +285,7 @@ export class AliveRuntime {
 			isStopping: () => this.stopping,
 			isBudgetExhausted: () => !this.budgetAllowsRun(),
 			toolAbortGate: this.toolAbort,
+			toolBackground: this.toolBackground,
 		});
 
 		const loaded = await loadModules(this.config, this.log);
@@ -325,6 +334,7 @@ export class AliveRuntime {
 			sessionFile: resumeSessionFile,
 			sandbox: this.sandbox,
 			toolAbortGate: this.toolAbort,
+			toolBackground: this.toolBackground,
 		});
 		// A resume target that cannot be reopened is not a dead process (#173): the
 		// session is already a fresh one, so close the interrupted run as aborted
@@ -720,6 +730,7 @@ export class AliveRuntime {
 		// Operator tool-abort polling belongs to a live runtime; a stop/restart is
 		// the separate graceful path and must not race it (#164, #181).
 		this.toolAbort?.stopPolling();
+		this.toolBackground?.dispose();
 		// Both `alive stop` and `alive restart` arrive as SIGTERM, so the initiator
 		// comes from the explicit argument, the stop-intent marker or the SIGTERM
 		// default (a service manager restart) — never from the signal alone (#168).

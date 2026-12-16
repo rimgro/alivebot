@@ -147,6 +147,15 @@ class HeavyPage extends EventEmitter {
 	frames() { return [this]; }
 	viewportSize() { return { width: 900, height: 720 }; }
 	async title() { return "Heavy fixture"; }
+	async evaluate(fn: unknown, arg?: unknown) { const __doc = { title: "Heavy fixture", querySelectorAll: (selector: string) => { const el = (value = "") => ({ getBoundingClientRect: () => ({ width: 10, height: 10 }), value, disabled: false, readOnly: false });  return []; } };
+		const __prevDoc = (globalThis as unknown as Record<string, unknown>).document;
+		const __prevStyle = (globalThis as unknown as Record<string, unknown>).getComputedStyle;
+		(globalThis as unknown as Record<string, unknown>).document = __doc;
+		(globalThis as unknown as Record<string, unknown>).getComputedStyle = () => ({ display: "block", visibility: "visible" });
+		try { return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown)(arg) : undefined; } finally {
+			if (__prevDoc === undefined) delete (globalThis as unknown as Record<string, unknown>).document; else (globalThis as unknown as Record<string, unknown>).document = __prevDoc;
+			if (__prevStyle === undefined) delete (globalThis as unknown as Record<string, unknown>).getComputedStyle; else (globalThis as unknown as Record<string, unknown>).getComputedStyle = __prevStyle;
+		} }
 	async goto(url: string) { this.address = url; }
 	private async extract<T>(operation: (element: { innerText: string; textContent: string }) => T): Promise<T> {
 		if (this.error) throw this.error;

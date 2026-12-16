@@ -864,6 +864,14 @@ export interface ToolsConfig {
 	compactCatalog?: boolean;
 	/** Tools that stay active in compact mode. Undefined = DEFAULT_COMPACT_KEEP_TOOLS. */
 	compactKeep?: string[];
+	/**
+	 * Background offload threshold for tool calls: a call still running after
+	 * this many milliseconds returns a placeholder immediately and its final
+	 * result arrives later as a notification event instead of blocking the
+	 * agent. 0 = disabled (exactly the old foreground behavior). Default 30000.
+	 * `idle`/`sleep` and the compact dispatchers are never backgrounded.
+	 */
+	backgroundAfterMs?: number;
 }
 
 /**
@@ -914,11 +922,16 @@ export function validateToolsConfig(value: unknown): ToolsConfig {
 	if (typeof compactCatalog !== "boolean") {
 		throw new Error(`tools.compactCatalog must be a boolean, got "${String(compactCatalog)}"`);
 	}
+	const backgroundAfterMs = raw.backgroundAfterMs === undefined || raw.backgroundAfterMs === null ? 30_000 : raw.backgroundAfterMs;
+	if (typeof backgroundAfterMs !== "number" || !Number.isInteger(backgroundAfterMs) || backgroundAfterMs < 0 || backgroundAfterMs > 600_000) {
+		throw new Error(`tools.backgroundAfterMs must be an integer between 0 and 600000, got "${String(backgroundAfterMs)}"`);
+	}
 	const normalized: ToolsConfig = {
 		builtin: Array.isArray(raw.builtin) ? raw.builtin : [...DEFAULT_CONFIG.tools.builtin],
 		bash: typeof raw.bash === "boolean" ? raw.bash : DEFAULT_CONFIG.tools.bash,
 		allowlist: Array.isArray(raw.allowlist) ? raw.allowlist : [...DEFAULT_CONFIG.tools.allowlist],
 		compactCatalog,
+		backgroundAfterMs,
 	};
 	if (raw.compactKeep !== undefined && raw.compactKeep !== null) {
 		if (!Array.isArray(raw.compactKeep)) throw new Error("tools.compactKeep must be an array of tool names");
@@ -1238,6 +1251,7 @@ export const DEFAULT_CONFIG: AliveConfig = {
 		// stay exactly as they were before the feature existed.
 		compactCatalog: false,
 		compactKeep: [...DEFAULT_COMPACT_KEEP_TOOLS],
+		backgroundAfterMs: 30_000,
 	},
 	memory: {
 		enabled: true,

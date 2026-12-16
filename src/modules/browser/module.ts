@@ -29,6 +29,7 @@ import { checkCanvas, type CanvasReport } from "./diagnostics.js";
 import { openSharedContext, sharedDirectory, sharedDownload, sharedOrigin, sharedToken, type SharedContext } from "./shared-client.js";
 import { ConversationAgentBrowser } from "./agent-browser.js";
 import { listenOn } from "./listener.js";
+import { assistanceReasonFromSignals, browserProbeExtractor, challengeKindFromSignals, isAccessDeniedTitle, privateEntryExtractor, PRIVATE_ENTRY_REASON, VERIFICATION_REASON, type BrowserProbeSignals } from "./probe.js";
 
 /** Failure text keeps the result self-explanatory without page content. */
 const READ_FAILED_HINT = "Nothing was written to a file; retry with a scoped selector. The browser session was kept.";
@@ -114,6 +115,7 @@ export class BrowserModule implements AliveModule {
 	private actionAbort?: AbortController;
 	private challengeMonitor?: ReturnType<typeof setInterval>;
 	private monitoringChallenge = false;
+	private commandInProgress = false;
 	private streamResponse?: http.ServerResponse;
 	private live?: BrowserLive;
 	private capturingFrame = false;
@@ -336,6 +338,8 @@ export class BrowserModule implements AliveModule {
 
 	command(params: Command, signal?: AbortSignal): Promise<Result> {
 		return this.enqueue(async () => {
+			this.commandInProgress = true;
+			try {
 			if (this.stopped || signal?.aborted) throw new Error("Browser is stopped or action was cancelled");
 			if (params.action === "status") return result(this.status());
 			if (params.action === "tabs") return result({ tabs: await this.listTabs() });
@@ -546,6 +550,7 @@ export class BrowserModule implements AliveModule {
 				this.navigationInProgress = false;
 				if (this.actionAbort === abort) this.actionAbort = undefined;
 			}
+			} finally { this.commandInProgress = false; }
 		});
 	}
 
@@ -819,96 +824,103 @@ export class BrowserModule implements AliveModule {
 		this.checkingStartedAt ??= Date.now();
 	}
 
-	private async challengeKind(): Promise<"automatic" | "interactive" | undefined> {
+	/** One combined detection pass: 1 evaluate in the main frame + 1 per auxiliary frame for private inputs. */
+	private async detectProbe(): Promise<{ signals: BrowserProbeSignals; kind: "automatic" | "interactive" | undefined; privateReason: string | undefined } | undefined> {
 		if (!this.page || this.page.isClosed()) return undefined;
-		const automaticTitle = /^(just a moment[.!… ]*|checking your browser[.!… ]*|проверка браузера[.!… ]*|проверяем браузер[.!… ]*|проверка на бота[.!… ]*)$/i.test((await this.page.title()).trim());
-		const groups = [
-			{ selector: 'iframe[src*="recaptcha"]', response: 'textarea[name="g-recaptcha-response"]' },
-			{ selector: 'iframe[src*="hcaptcha"]', response: 'textarea[name="h-captcha-response"], textarea[name="g-recaptcha-response"]' },
-			{ selector: 'iframe[src*="challenges.cloudflare.com"]', response: 'input[name="cf-turnstile-response"]' },
-			{ selector: '.smart-captcha, iframe[src*="smartcaptcha.cloud.yandex.ru"], iframe[src*="smartcaptcha.yandexcloud.net"]', response: 'input[name="smart-token"]' },
-		];
-		for (const group of groups) {
-			const widgets = this.page.locator(group.selector);
-			let visible = false;
-			for (let i = 0, count = Math.min(await widgets.count(), 10); i < count; i++) visible ||= await widgets.nth(i).isVisible();
-			if (!visible) continue;
-			// Providers commonly leave a completed checkbox iframe visible. Observe
-			// the provider's response field without exporting or modifying its value.
-			let completed = false;
-			if (group.response) {
-				const responses = this.page.locator(group.response);
-				for (let i = 0, count = Math.min(await responses.count(), 10); i < count; i++) completed ||= !!(await responses.nth(i).inputValue()).trim();
+		const page = this.page;
+		const signals = await page.evaluate(browserProbeExtractor) as BrowserProbeSignals;
+		if (!signals || typeof signals !== "object") return undefined;
+		// Normalize in case a transport/fake returns a partial shape.
+		const normalized: BrowserProbeSignals = {
+			title: typeof signals.title === "string" ? signals.title : "",
+			captchaInteractive: !!signals.captchaInteractive,
+			challengeFormVisible: !!signals.challengeFormVisible,
+			challengeFormHasVisibleControl: !!signals.challengeFormHasVisibleControl,
+			challengeRunningVisible: !!signals.challengeRunningVisible,
+			privateEntry: !!signals.privateEntry,
+		};
+		if (!normalized.privateEntry) {
+			let frames: unknown[] = [];
+			try { frames = page.frames() as unknown[]; } catch { frames = []; }
+			let mainFrame: unknown;
+			try { mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : frames[0]; } catch { mainFrame = frames[0]; }
+			for (const frame of frames) {
+				if (frame === mainFrame) continue;
+				try {
+					const found = await (frame as { evaluate: (fn: typeof privateEntryExtractor) => Promise<unknown> }).evaluate(privateEntryExtractor);
+					if (found) { normalized.privateEntry = true; break; }
+				} catch { /* detached/aux failures: skip this frame, next probe retries */ }
 			}
-			if (!completed) return "interactive";
 		}
-		const form = this.page.locator("#challenge-form");
-		for (let i = 0, count = Math.min(await form.count(), 10); i < count; i++) if (await form.nth(i).isVisible()) {
-			if (!this.automaticCheckHeader && !automaticTitle) return "interactive";
-			const controls = this.page.locator('#challenge-form button, #challenge-form input:not([type="hidden"])');
-			for (let j = 0, count = Math.min(await controls.count(), 10); j < count; j++) if (await controls.nth(j).isVisible()) return "interactive";
-			return "automatic";
-		}
-		const checking = this.page.locator("#challenge-running");
-		for (let i = 0, count = Math.min(await checking.count(), 10); i < count; i++) if (await checking.nth(i).isVisible()) return "automatic";
-		if (automaticTitle) return "automatic";
-		return undefined;
+		return { signals: normalized, kind: challengeKindFromSignals(normalized, this.automaticCheckHeader), privateReason: normalized.privateEntry ? PRIVATE_ENTRY_REASON : undefined };
+	}
+
+	private async challengeKind(): Promise<"automatic" | "interactive" | undefined> {
+		return (await this.detectProbe())?.kind;
 	}
 
 	private async probeChallenge(signal?: AbortSignal): Promise<void> {
-		const kind = await this.challengeKind();
-		if (kind === "automatic") {
-			// Some compatibility pages use 403/498 without cf-mitigated. A known
-			// passive marker permits bounded observation, not an access-denial retry.
+		let detected = await this.detectProbe();
+		if (detected?.kind === "automatic") {
 			if (!this.handoff && ["denied", "http-error"].includes(this.accessState)) this.pausedReason = undefined;
 			this.startAutomaticCheck();
 		}
-		if (this.accessState === "checking") await this.waitAutomaticCheck(signal);
-		const reason = await this.assistanceReason();
+		if (this.accessState === "checking") {
+			const afterWait = await this.waitAutomaticCheck(signal);
+			if (afterWait) detected = afterWait;
+		}
+		const reason = detected ? assistanceReasonFromSignals(detected.signals, this.automaticCheckHeader) : undefined;
 		if (reason && (!this.pausedReason || this.accessState === "checking" || reason.includes("private"))) this.pauseFor(reason.includes("private") ? "private-entry" : "verification", reason);
-		if (!this.pausedReason && this.page && /^(access denied|403 forbidden|доступ (временно )?ограничен)(\s*$|\s*[-—|:])/i.test((await this.page.title()).trim())) this.pauseFor("denied", "The page explicitly denies access");
+		if (!this.pausedReason && detected && isAccessDeniedTitle(detected.signals.title)) this.pauseFor("denied", "The page explicitly denies access");
 		if (this.pausedReason && !this.handoffSuppressed) await this.beginHandoff(this.pausedReason);
 	}
 
-	private async waitAutomaticCheck(signal?: AbortSignal): Promise<void> {
+	private async waitAutomaticCheck(signal?: AbortSignal): Promise<{ signals: BrowserProbeSignals; kind: "automatic" | "interactive" | undefined; privateReason: string | undefined } | undefined> {
 		const cancel = AbortSignal.any([this.ctx!.signal, ...(signal ? [signal] : [])]);
+		let last: { signals: BrowserProbeSignals; kind: "automatic" | "interactive" | undefined; privateReason: string | undefined } | undefined;
 		while (!this.stopped && this.accessState === "checking") {
 			cancel.throwIfAborted();
 			if (!this.page || this.page.isClosed()) throw new Error("Browser page closed during compatibility check");
-			let kind: Awaited<ReturnType<BrowserModule["challengeKind"]>>;
+			let detected: NonNullable<Awaited<ReturnType<BrowserModule["detectProbe"]>>>;
 			try {
-				if (await this.privateEntryReason()) { this.pauseFor("private-entry", "The page requires private password or verification code entry by the operator"); break; }
-				kind = await this.challengeKind();
+				const result = await this.detectProbe();
+				if (!result) throw new Error("Browser page closed during compatibility check");
+				detected = result;
 			} catch (error) {
+				if (error instanceof Error && error.message === "Browser page closed during compatibility check") throw error;
 				if (!/execution context.*destroyed|cannot find context|frame.*detached|navigation/i.test(error instanceof Error ? error.message : "")) throw error;
 				if (Date.now() - this.checkingStartedAt! >= this.config.challengeWaitMs) { this.pauseFor("verification", "Automatic browser check did not finish; operator assistance is required"); break; }
 				await delay(100, undefined, { signal: cancel }); continue;
 			}
+			last = detected;
+			if (detected.privateReason) { this.pauseFor("private-entry", detected.privateReason); break; }
+			const kind = detected.kind;
 			if (kind === "automatic") this.checkingObservedMarker = true;
-			if (kind === "interactive") { this.pauseFor("verification", "The page requires human verification"); break; }
+			if (kind === "interactive") { this.pauseFor("verification", VERIFICATION_REASON); break; }
 			const elapsed = Date.now() - this.checkingStartedAt!;
 			const completedInPlace = this.checkingObservedMarker && this.lastHttpStatus !== undefined && this.lastHttpStatus >= 200 && this.lastHttpStatus < 300;
 			if (!kind && (!this.automaticCheckHeader || completedInPlace) && (this.lastHttpStatus === undefined || this.lastHttpStatus < 400) && elapsed >= 400) {
 				this.accessState = "ready"; this.pausedReason = undefined; this.checkingStartedAt = undefined;
 				this.automaticCheckHeader = false; this.checkingObservedMarker = false;
-				return;
+				return last;
 			}
 			if (elapsed >= this.config.challengeWaitMs) { this.pauseFor("verification", "Automatic browser check did not finish; operator assistance is required"); break; }
 			await delay(Math.min(200, Math.max(1, this.config.challengeWaitMs - elapsed)), undefined, { signal: cancel });
 		}
 		if (this.stopped) throw new Error("Browser stopped during compatibility check");
+		return last;
 	}
 
 	/** Observe widgets rendered after navigation without requiring another agent action. */
 	private async monitorChallenge(): Promise<void> {
-		if (this.stopped || this.navigationInProgress || !this.monitorArmed || (this.pausedReason && this.accessState !== "checking") || this.handoffSuppressed || !this.page || this.monitoringChallenge) return;
+		if (this.stopped || this.navigationInProgress || this.commandInProgress || !this.monitorArmed || (this.pausedReason && this.accessState !== "checking") || this.handoffSuppressed || !this.page || this.monitoringChallenge) return;
 		this.monitoringChallenge = true;
 		try {
-			const kind = await this.challengeKind(), privateReason = await this.privateEntryReason();
-			if (this.stopped) return;
-			if (privateReason) this.pauseFor("private-entry", privateReason);
-			else if (kind === "automatic") this.startAutomaticCheck();
-			else if (kind === "interactive") this.pauseFor("verification", "The page requires human verification");
+			const detected = await this.detectProbe();
+			if (this.stopped || this.commandInProgress) return;
+			if (detected?.privateReason) this.pauseFor("private-entry", detected.privateReason);
+			else if (detected?.kind === "automatic") this.startAutomaticCheck();
+			else if (detected?.kind === "interactive") this.pauseFor("verification", VERIFICATION_REASON);
 			if (this.pausedReason) await this.enqueue(() => this.probeChallenge());
 		} catch {
 			// Navigation or closing a page can invalidate an in-flight observation.
@@ -916,22 +928,12 @@ export class BrowserModule implements AliveModule {
 	}
 
 	private async assistanceReason(): Promise<string | undefined> {
-		const privateReason = await this.privateEntryReason();
-		if (privateReason) return privateReason;
-		if (await this.challengeKind()) return "The page requires human verification";
-		return undefined;
+		const detected = await this.detectProbe();
+		return detected ? assistanceReasonFromSignals(detected.signals, this.automaticCheckHeader) : undefined;
 	}
 
 	private async privateEntryReason(): Promise<string | undefined> {
-		if (!this.page || this.page.isClosed()) return undefined;
-		for (const frame of this.page.frames()) {
-			const fields = frame.locator('input[type="password"], input[autocomplete="one-time-code"]');
-			for (let i = 0, count = Math.min(await fields.count(), 20); i < count; i++) {
-				const field = fields.nth(i);
-				if (await field.isVisible() && await field.isEditable()) return "The page requires private password or verification code entry by the operator";
-			}
-		}
-		return undefined;
+		return (await this.detectProbe())?.privateReason;
 	}
 
 	private async beginHandoff(reason: string, renew = false, expiresAt?: number, announce = true): Promise<Record<string, unknown>> {
@@ -1052,7 +1054,8 @@ export class BrowserModule implements AliveModule {
 	private async resumeOperator(keepLive = false): Promise<void> {
 		if (!this.page || this.page.isClosed()) throw new HttpError(410, "Browser page closed");
 		if (Date.now() < this.retryAt) throw new HttpError(409, "Rate limit cooldown has not elapsed");
-		if ((this.lastHttpStatus !== undefined && this.lastHttpStatus >= 400) || await this.assistanceReason() || (this.accessState === "denied" && /^(access denied|403 forbidden|доступ (временно )?ограничен)(\s*$|\s*[-—|:])/i.test((await this.page.title()).trim()))) {
+		const detectedForResume = (this.lastHttpStatus !== undefined && this.lastHttpStatus >= 400) ? undefined : await this.detectProbe();
+		if ((this.lastHttpStatus !== undefined && this.lastHttpStatus >= 400) || (detectedForResume ? assistanceReasonFromSignals(detectedForResume.signals, this.automaticCheckHeader) : undefined) || (this.accessState === "denied" && detectedForResume && isAccessDeniedTitle(detectedForResume.signals.title))) {
 			throw new HttpError(409, "Site still requires verification, private login entry, or denies access. Finish the permitted action before resuming.");
 		}
 		await this.releasePointer();
